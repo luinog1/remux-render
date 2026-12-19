@@ -8146,7 +8146,11 @@ impl Media {
             .ids
             .as_ref()
             .is_some_and(|ids| ids.len() == 1);
-        let requested_relations = api::fields_include_relations(filter.fields.as_deref());
+        let requested_relations = api::fields_include_relations(
+            filter
+                .fields
+                .as_deref(),
+        );
         let include_relations = allow_relations_for_list && requested_relations;
 
         // Revert of #178: singles/EPs show in the Albums section again (they were
