@@ -8139,6 +8139,16 @@ impl Media {
                 .as_ref()
         });
 
+        // Jellyfin catalog/list requests can ask for relations for every item in a
+        // page. Loading cast, genres and studios for a full page is expensive;
+        // detail lookups for one item still load the requested relations.
+        let allow_relations_for_list = filter
+            .ids
+            .as_ref()
+            .is_some_and(|ids| ids.len() == 1);
+        let requested_relations = api::fields_include_relations(filter.fields.as_deref());
+        let include_relations = allow_relations_for_list && requested_relations;
+
         // Revert of #178: singles/EPs show in the Albums section again (they were
         // hidden, leaving artist pages empty for single-only artists — #208). The
         // album_kinds column/filter machinery stays for compatibility but is not
@@ -8191,11 +8201,7 @@ impl Media {
                     .fields
                     .as_deref()
                     .is_some_and(|f| f.contains(&api::ItemFields::RecursiveItemCount)),
-                include_relations: api::fields_include_relations(
-                    filter
-                        .fields
-                        .as_deref(),
-                ),
+                include_relations,
                 include_people: Some(api::fields_include_people(
                     filter
                         .fields
