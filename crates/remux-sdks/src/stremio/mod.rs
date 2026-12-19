@@ -97,6 +97,14 @@ pub struct Manifest {
     pub catalogs: Vec<Catalog>,
     pub id_prefixes: Option<Vec<String>>,
     pub logo: Option<String>,
+    pub behavior_hints: Option<ManifestBehaviorHints>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestBehaviorHints {
+    #[serde(default)]
+    pub epg_provider: bool,
 }
 
 impl Manifest {
@@ -258,6 +266,63 @@ impl Endpoint for CatalogEndpoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogResponse {
     pub metas: Vec<Meta>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GuideEndpoint {
+    pub catalog_id: String,
+    pub date: chrono::NaiveDate,
+    pub skip: Option<usize>,
+}
+
+impl Endpoint for GuideEndpoint {
+    type Output = GuideResponse;
+
+    fn path(&self) -> String {
+        let mut path = format!("/catalog/tv/{}/date={}", self.catalog_id, self.date);
+        if let Some(skip) = self.skip {
+            path.push_str(&format!("&skip={skip}"));
+        }
+        path.push_str(".json");
+        path
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideResponse {
+    pub metas_detailed: Vec<GuideChannel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuideChannel {
+    pub id: String,
+    #[serde(default)]
+    pub videos: Vec<GuideProgram>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideProgram {
+    pub id: String,
+    pub title: Option<String>,
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_guide_time")]
+    pub start_time: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "deserialize_guide_time")]
+    pub end_time: Option<DateTime<Utc>>,
+    pub overview: Option<String>,
+    pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+}
+
+fn deserialize_guide_time<'de, D>(de: D) -> Result<Option<DateTime<Utc>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<serde_json::Value>::deserialize(de)?
+        .and_then(|value| serde_json::from_value(value).ok()))
 }
 
 // #[skip_serializing_none]
@@ -555,15 +620,60 @@ pub enum ReleaseInfo {
     Ongoing { start: i32 },
     /// Series has ended (e.g. `"2016-2025"`).
     Ended { start: i32, end: i32 },
+    /// A live TV listing that is on air now (`"LIVE"`), sent by addons that
+    /// give no `released` time.
+    Live,
+    /// A listing's start time, sent by addons that give no `released` time
+    /// (e.g. `"29 Nov 2026 · 10:30 UTC"` or an RFC 3339 timestamp).
+    StartsAt(DateTime<Utc>),
 }
 
 impl ReleaseInfo {
+    /// Start or release year carried by this `releaseInfo` entry, if valid.
+    pub fn start_year(&self) -> Option<i32> {
+        let year = match self {
+            ReleaseInfo::Year(y)
+            | ReleaseInfo::Ongoing { start: y }
+            | ReleaseInfo::Ended { start: y, .. } => Some(*y),
+            ReleaseInfo::StartsAt(dt) => Some(chrono::Datelike::year(dt)),
+            ReleaseInfo::Live => None,
+        };
+        // Deserializing non-numeric strings (e.g. "", "TBA", "-2023") produces 0 via unwrap_or(0).
+        year.filter(|&y| y > 0)
+    }
+
     pub fn end_year(&self) -> Option<i32> {
         match self {
             ReleaseInfo::Ended { end, .. } => Some(*end),
             _ => None,
         }
     }
+}
+
+/// A start time written as text: RFC 3339, or a day, month name, year and
+/// UTC time with any separator between date and time
+/// (`"29 Nov 2026 · 10:30 UTC"`).
+fn parse_release_datetime(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    let words: Vec<&str> = s
+        .split(|c: char| c.is_whitespace() || c == '·' || c == ',' || c == '|')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let [day, month, year, time, rest @ ..] = words.as_slice() else {
+        return None;
+    };
+    if !matches!(rest, [] | ["UTC"] | ["GMT"] | ["Z"]) {
+        return None;
+    }
+    chrono::NaiveDateTime::parse_from_str(
+        &format!("{day} {month} {year} {time}"),
+        "%d %b %Y %H:%M",
+    )
+    .ok()
+    .map(|dt| dt.and_utc())
 }
 
 impl<'de> serde::Deserialize<'de> for ReleaseInfo {
@@ -580,6 +690,15 @@ impl<'de> serde::Deserialize<'de> for ReleaseInfo {
             Raw::Int(n) => return Ok(ReleaseInfo::Year(n)),
             Raw::Str(s) => s,
         };
+
+        if s.trim()
+            .eq_ignore_ascii_case("live")
+        {
+            return Ok(ReleaseInfo::Live);
+        }
+        if let Some(start) = parse_release_datetime(&s) {
+            return Ok(ReleaseInfo::StartsAt(start));
+        }
 
         // Normalize en dash (U+2013) and em dash (U+2014) to ASCII hyphen.
         let s = s
@@ -1121,6 +1240,19 @@ pub struct BehaviorHints {
     pub not_web_ready: Option<bool>,
     pub video_size: Option<i64>,
     pub media_info: Option<crate::remuxdb::MediaInfo>,
+    /// Stremio's `proxyHeaders`: headers a proxy should send when fetching
+    /// this stream's URL, and headers to forward from its response.
+    pub proxy_headers: Option<ProxyHeaders>,
+}
+
+#[skip_serializing_none]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyHeaders {
+    #[serde(default)]
+    pub request: HashMap<String, String>,
+    #[serde(default)]
+    pub response: HashMap<String, String>,
 }
 
 /// AIOStreams extension: torrent sub-object within `streamData`.
@@ -1143,6 +1275,16 @@ pub struct StreamDataService {
     pub cached: Option<bool>,
 }
 
+/// AIOStreams extension: what the add-on parsed from the release name, within
+/// `streamData`. Only the fields remux uses are read.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamDataParsedFile {
+    /// Audio languages by English name ("English", "Latino", "Multi", ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+}
+
 /// AIOStreams extension: rich source metadata returned when `User-Agent: AIOStreams/...` is sent.
 #[skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1157,9 +1299,42 @@ pub struct StreamData {
     pub addon: Option<String>,
     pub filename: Option<String>,
     pub service: Option<StreamDataService>,
+    pub parsed_file: Option<StreamDataParsedFile>,
 }
 
 impl Stream {
+    /// Audio languages the add-on reports for this release, as ISO 639-2/B
+    /// codes, deduplicated in the order given. "Multi" / "Dual Audio" are kept
+    /// as `mul` (the release has more audio than listed); other labels that are
+    /// not a language ("Dubbed", ...) and unknown names are left out.
+    pub fn audio_languages(&self) -> Vec<String> {
+        let mut codes: Vec<String> = Vec::new();
+        let names = self
+            .stream_data
+            .as_ref()
+            .and_then(|data| {
+                data.parsed_file
+                    .as_ref()
+            })
+            .map(|parsed| {
+                parsed
+                    .languages
+                    .as_slice()
+            })
+            .unwrap_or_default();
+        for name in names {
+            if let Some(code) = crate::remux::language_code_from_name(name) {
+                if !codes
+                    .iter()
+                    .any(|c| c == code)
+                {
+                    codes.push(code.to_string());
+                }
+            }
+        }
+        codes
+    }
+
     /// Prefer the service-specific AIOStreams status when both hints exist.
     pub fn cached_status(&self) -> Option<bool> {
         self.stream_data
@@ -1475,6 +1650,48 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_addon_reported_audio_languages() {
+        let stream: Stream = serde_json::from_value(serde_json::json!({
+            "streamData": {
+                "parsedFile": {
+                    "resolution": "1080p",
+                    "languages": ["English", "Latino", "Multi", "Spanish", "Dual Audio"]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            stream
+                .stream_data
+                .as_ref()
+                .and_then(|d| d
+                    .parsed_file
+                    .as_ref())
+                .map(|p| p
+                    .languages
+                    .len()),
+            Some(5)
+        );
+        // Latino and Spanish are one code; Multi and Dual Audio are one
+        // "more audio than listed" marker.
+        assert_eq!(stream.audio_languages(), vec!["eng", "spa", "mul"]);
+
+        let bare: Stream = serde_json::from_value(serde_json::json!({
+            "streamData": {"parsedFile": {}}
+        }))
+        .unwrap();
+        assert!(
+            bare.audio_languages()
+                .is_empty()
+        );
+        let none: Stream = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(
+            none.audio_languages()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn parses_standard_duration_strings() {
         assert_eq!(
             parse_duration_lossy("31 min").unwrap(),
@@ -1571,6 +1788,34 @@ mod tests {
     }
 
     #[test]
+    fn release_info_live() {
+        let ri: ReleaseInfo = serde_json::from_str(r#""LIVE""#).unwrap();
+        assert_eq!(ri, ReleaseInfo::Live);
+        let ri: ReleaseInfo = serde_json::from_str(r#"" live ""#).unwrap();
+        assert_eq!(ri, ReleaseInfo::Live);
+    }
+
+    #[test]
+    fn release_info_start_time() {
+        let at = |s: &str| {
+            serde_json::from_value::<ReleaseInfo>(serde_json::Value::String(s.into()))
+                .unwrap()
+        };
+        let expected = ReleaseInfo::StartsAt(
+            "2026-11-29T10:30:00Z"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(at("29 Nov 2026 · 10:30 UTC"), expected);
+        assert_eq!(at("29 Nov 2026 10:30"), expected);
+        assert_eq!(at("2026-11-29T10:30:00Z"), expected);
+        assert_eq!(at("2026-11-29T11:30:00+01:00"), expected);
+        // Years and ranges stay what they were.
+        assert_eq!(at("2016"), ReleaseInfo::Year(2016));
+        assert_eq!(at("2016-"), ReleaseInfo::Ongoing { start: 2016 });
+    }
+
+    #[test]
     fn release_info_integer() {
         let ri: ReleaseInfo = serde_json::from_str("2016").unwrap();
         assert_eq!(ri, ReleaseInfo::Year(2016));
@@ -1642,5 +1887,38 @@ mod resource_tests {
                 ResourceType::Other("something_new".into()),
             ]
         );
+    }
+
+    #[test]
+    fn release_info_start_year_extracts_year_variants() {
+        use chrono::TimeZone;
+        assert_eq!(ReleaseInfo::Year(2022).start_year(), Some(2022));
+        assert_eq!(
+            ReleaseInfo::Ongoing { start: 2021 }.start_year(),
+            Some(2021)
+        );
+        assert_eq!(
+            ReleaseInfo::Ended {
+                start: 2019,
+                end: 2023,
+            }
+            .start_year(),
+            Some(2019)
+        );
+        let dt = chrono::Utc
+            .with_ymd_and_hms(2026, 11, 29, 10, 30, 0)
+            .unwrap();
+        assert_eq!(ReleaseInfo::StartsAt(dt).start_year(), Some(2026));
+        assert_eq!(ReleaseInfo::Live.start_year(), None);
+
+        for raw in ["", "TBA", "N/A", "2024 (US)", "-2023", "abc-"] {
+            let parsed: ReleaseInfo =
+                serde_json::from_value(serde_json::json!(raw)).unwrap();
+            assert_eq!(
+                parsed.start_year(),
+                None,
+                "junk releaseInfo {raw:?} must yield None"
+            );
+        }
     }
 }

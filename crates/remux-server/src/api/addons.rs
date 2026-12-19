@@ -135,6 +135,7 @@ fn addon_to_dto(addon: Addon, addons: &AddonService) -> AddonDto {
             for t in addon
                 .types
                 .iter()
+                .flatten()
                 .cloned()
                 .map(Into::into)
             {
@@ -161,10 +162,12 @@ fn addon_to_dto(addon: Addon, addons: &AddonService) -> AddonDto {
         resources: addon.resources,
         types: addon
             .types
-            .iter()
-            .cloned()
-            .map(Into::into)
-            .collect(),
+            .map(|types| {
+                types
+                    .into_iter()
+                    .map(Into::into)
+                    .collect()
+            }),
         enabled: addon.enabled,
         supported_resources,
         supported_types,
@@ -316,17 +319,20 @@ pub async fn create_addon(
     } else {
         payload.resources
     };
-    let types: Vec<DbMediaKind> = if payload
+    let types = if payload
         .types
         .is_empty()
     {
-        derived_types
+        // Every type the addon supports; an empty list would mean none.
+        (!derived_types.is_empty()).then_some(derived_types)
     } else {
-        payload
-            .types
-            .into_iter()
-            .map(DbMediaKind::from)
-            .collect()
+        Some(
+            payload
+                .types
+                .into_iter()
+                .map(DbMediaKind::from)
+                .collect(),
+        )
     };
 
     let now = Utc::now().naive_utc();
@@ -420,11 +426,13 @@ pub async fn update_addon(
         }
     }
     if let Some(types) = &types {
-        let types: Vec<_> = types
-            .iter()
-            .cloned()
-            .map(DbMediaKind::from)
-            .collect();
+        let types = Some(
+            types
+                .iter()
+                .cloned()
+                .map(DbMediaKind::from)
+                .collect(),
+        );
         if addon.system {
             if types != addon.types {
                 warn!("ignoring types change on system addon {}", addon.id);
@@ -521,7 +529,7 @@ pub async fn update_addon(
             addon.resources = derived_resources;
         }
         if types.is_none() {
-            addon.types = derived_types;
+            addon.types = (!derived_types.is_empty()).then_some(derived_types);
         }
     }
 
@@ -641,13 +649,16 @@ pub async fn get_addon_catalogs(
             max_items: c.max_items,
             tags: c.tags,
             collection_id: Some(c.collection_id),
+            collection: c.collection,
+            window: c.window,
         })
         .collect();
 
     Ok(Json(result))
 }
 
-/// Batch-update enabled/max_items for an addon's catalogs.
+/// Batch-update the settings of an addon's catalogs: enabled, cap, tags,
+/// collection and yearly window (`None` is all year).
 #[post("/addons/{id}/catalogs")]
 pub async fn update_addon_catalogs(
     State(state): State<AppState>,
@@ -685,12 +696,21 @@ pub async fn update_addon_catalogs(
                     })
                     .unwrap_or_default()
             });
+        let collection = req
+            .collection
+            .unwrap_or_else(|| {
+                states
+                    .get(&local_id)
+                    .is_some_and(|s| s.collection)
+            });
         states.insert(
             local_id.clone(),
             crate::addons::CatalogState {
                 enabled: req.enabled,
                 max_items: req.max_items,
                 tags: new_tags.clone(),
+                collection,
+                window: req.window,
             },
         );
 
@@ -859,6 +879,78 @@ mod test {
         );
     }
 
+    /// A discover catalog is listed with the built-in TMDB ones, on by
+    /// default, and its yearly window is a catalog setting saved and listed
+    /// like the cap.
+    #[tokio::test]
+    async fn catalog_window_is_saved_and_listed() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let (h, v) = auth(&token);
+        let now = chrono::Utc::now().naive_utc();
+        let addon_id = Uuid::new_v4();
+        Addon {
+            id: addon_id,
+            name: "tmdb-discover".to_string(),
+            preset: remux_sdks::remux::AddonPresetRef {
+                kind: "tmdb".to_string(),
+                config: json!({ "discover_catalogs": [
+                    {"id": "xmas", "name": "Christmas", "kind": "movie", "with_keywords": "207317"},
+                ]})
+                .into(),
+            },
+            resources: vec![remux_sdks::stremio::ResourceType::Catalog],
+            types: None,
+            enabled: true,
+            priority: 0,
+            system: false,
+            is_default: true,
+            http_redirect_stream: false,
+            subtitle_extraction: false,
+            probe_on_scan: false,
+            service_filter: vec![],
+            created_at: now,
+            updated_at: now,
+        }
+        .insert(&ctx.db)
+        .await
+        .unwrap();
+        ctx.addons
+            .reload(&ctx.db, &ctx.config)
+            .await
+            .unwrap();
+        let list = async || -> Vec<AddonCatalogDto> {
+            server
+                .get(&format!("/addons/{addon_id}/catalogs"))
+                .add_header(h.clone(), v.clone())
+                .await
+                .json()
+        };
+        let xmas = |cats: Vec<AddonCatalogDto>| {
+            cats.into_iter()
+                .find(|c| c.catalog_id == format!("addon:{addon_id}:discover:xmas"))
+                .unwrap()
+        };
+
+        let listed = xmas(list().await);
+        assert!(listed.enabled);
+        assert_eq!(listed.window, None);
+
+        let window: remux_sdks::remux::YearlyWindow =
+            serde_json::from_value(json!({"from": "12-01", "to": "12-26"})).unwrap();
+        server
+            .post(&format!("/addons/{addon_id}/catalogs"))
+            .add_header(h.clone(), v.clone())
+            .json(&json!([{
+                "catalogId": format!("addon:{addon_id}:discover:xmas"),
+                "enabled": true,
+                "window": window,
+            }]))
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        assert_eq!(xmas(list().await).window, Some(window));
+    }
+
     #[tokio::test]
     async fn list_addon_kinds_includes_stremio() {
         let (server, _ctx, token) = authenticated_server().await;
@@ -894,6 +986,24 @@ mod test {
     async fn create_list_delete_addon_roundtrip() {
         let (server, ctx, token) = authenticated_server().await;
         let (h, v) = auth(&token);
+        // Serve the manifest locally so the test needs no network. The SDK
+        // response cache is process-wide and keyed by URL, so use a path no
+        // other test uses.
+        let manifest = httpmock::MockServer::start();
+        manifest.mock(|when, then| {
+            when.path("/roundtrip-addon/manifest.json");
+            then.status(200)
+                .json_body(json!({
+                    "id": "org.test.roundtrip",
+                    "name": "Test Cinemeta",
+                    "version": "1.0.0",
+                    "resources": ["catalog", "meta"],
+                    "types": ["movie", "series"],
+                    "catalogs": [
+                        { "type": "movie", "id": "top", "name": "Popular" }
+                    ]
+                }));
+        });
 
         // Record baseline count (migrations may seed default addons).
         let initial: Vec<AddonDto> = server
@@ -909,7 +1019,7 @@ mod test {
             .json(&json!({
                 "preset": {
                     "kind": "stremio",
-                    "config": { "manifest_url": "https://v3-cinemeta.strem.io/manifest.json" }
+                    "config": { "manifest_url": manifest.url("/roundtrip-addon/manifest.json") }
                 },
                 "name": "Test Cinemeta",
                 "resources": ["catalog"],
@@ -1028,6 +1138,8 @@ mod test {
         assert!(
             created
                 .types
+                .as_deref()
+                .unwrap_or_default()
                 .contains(&MediaKind::Movie)
         );
 
@@ -1043,11 +1155,15 @@ mod test {
         assert!(
             updated
                 .types
+                .as_deref()
+                .unwrap_or_default()
                 .contains(&MediaKind::Series)
         );
         assert!(
             !updated
                 .types
+                .as_deref()
+                .unwrap_or_default()
                 .contains(&MediaKind::Movie)
         );
 
@@ -1066,7 +1182,7 @@ mod test {
             explicit.resources,
             vec![remux_sdks::stremio::ResourceType::Stream]
         );
-        assert_eq!(explicit.types, vec![MediaKind::Series]);
+        assert_eq!(explicit.types, Some(vec![MediaKind::Series]));
 
         let (h, v) = auth(&token);
         let explicit_empty: AddonDto = server
@@ -1084,11 +1200,8 @@ mod test {
                 .resources
                 .is_empty()
         );
-        assert!(
-            explicit_empty
-                .types
-                .is_empty()
-        );
+        // Unticking every type is kept: none, not all.
+        assert_eq!(explicit_empty.types, Some(vec![]));
     }
 
     #[tokio::test]
@@ -1105,7 +1218,7 @@ mod test {
                     .into(),
             },
             resources: vec![],
-            types: vec![],
+            types: None,
             enabled: false,
             priority: 0,
             created_at: now,
@@ -1150,9 +1263,9 @@ mod test {
                 .is_empty()
         );
         assert!(
-            !addon
+            addon
                 .types
-                .is_empty()
+                .is_some_and(|types| !types.is_empty())
         );
     }
 
@@ -1178,7 +1291,7 @@ mod test {
                     .into(),
             },
             resources: vec![],
-            types: vec![],
+            types: None,
             enabled: true,
             priority: 0,
             created_at: now,

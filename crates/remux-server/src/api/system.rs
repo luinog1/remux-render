@@ -303,6 +303,10 @@ pub async fn update_system_configuration(
         &config,
     )
     .await?;
+    state
+        .ctx
+        .store
+        .delete(crate::addons::tmdb::TRANSLATION_LANGUAGES_CACHE_KEY);
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -724,6 +728,30 @@ fn action_display_name(action: &str) -> String {
     .to_string()
 }
 
+/// The label of an entry: Jellyfin's sentence for a playback start or stop,
+/// built from the entry's raw parts, or the action's display name.
+fn entry_display_name(entry: &db::ActivityLog) -> String {
+    let verb = match entry
+        .action
+        .as_str()
+    {
+        "VideoPlayback" | "AudioPlayback" => "is playing",
+        "VideoPlaybackStopped" | "AudioPlaybackStopped" => "has finished playing",
+        action => return action_display_name(action),
+    };
+    let item = entry
+        .item_name
+        .as_deref()
+        .unwrap_or_default();
+    match entry
+        .device_name
+        .as_deref()
+    {
+        Some(device) => format!("{} {verb} {item} on {device}", entry.user_name),
+        None => format!("{} {verb} {item}", entry.user_name),
+    }
+}
+
 /// Get activity log entries
 #[get("/system/activitylog/entries")]
 pub async fn system_activity_log(
@@ -755,11 +783,12 @@ pub async fn system_activity_log(
     let items: Vec<ActivityLogEntry> = rows
         .into_iter()
         .map(|r| ActivityLogEntry {
+            name: Some(entry_display_name(&r)),
             id: Some(r.id),
-            name: Some(action_display_name(&r.action)),
             overview: r.details,
             short_overview: None,
             type_: Some(r.action),
+            item_id: r.item_id,
             date: Some(r.timestamp),
             user_id: Some(r.user_id),
             severity: Some("Information".to_string()),
@@ -904,7 +933,7 @@ async fn shutdown_server() -> Result<()> {
 #[get("/system/info")]
 pub async fn system_info(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    session: auth::AuthSession,
 ) -> Result<impl IntoResponse> {
     let config = crate::db::Settings::get_config(
         &state
@@ -930,6 +959,19 @@ pub async fn system_info(
         is_shutting_down: false,
         supports_library_monitor: true,
         web_socket_port_number: 3000,
+        // A server path, so only admins see it (the dashboard shows the
+        // default backup directory under it).
+        program_data_path: session
+            .user
+            .is_admin
+            .then(|| {
+                state
+                    .ctx
+                    .config
+                    .data_dir
+                    .display()
+                    .to_string()
+            }),
         ..Default::default()
     }))
 }
@@ -1077,6 +1119,62 @@ mod test {
         assert_eq!(system_info.can_self_restart, Some(true));
         assert_eq!(system_info.has_pending_restart, false);
         assert_eq!(system_info.is_shutting_down, false);
+    }
+
+    #[tokio::test]
+    async fn system_info_shows_the_data_path_to_admins_only() {
+        let (server, ctx, admin_token) = authenticated_server().await;
+        let admin_auth = auth_header_with_token(&admin_token);
+        let get_info = |auth: String| {
+            server
+                .get("/system/info")
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+        };
+
+        let admin: crate::api::SystemInfo = get_info(admin_auth.clone())
+            .await
+            .json();
+        assert_eq!(
+            admin.program_data_path,
+            Some(
+                ctx.0
+                    .config
+                    .data_dir
+                    .display()
+                    .to_string()
+            )
+        );
+
+        server
+            .post("/users/new")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&admin_auth).unwrap(),
+            )
+            .json(&json!({ "Name": "regularuser", "Password": "pass1234" }))
+            .await
+            .assert_status_ok();
+        let resp = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(crate::integration_test::AUTH_HEADER),
+            )
+            .json(&json!({ "Username": "regularuser", "Pw": "pass1234" }))
+            .await;
+        resp.assert_status_ok();
+        let regular_auth = auth_header_with_token(
+            resp.json::<serde_json::Value>()["AccessToken"]
+                .as_str()
+                .unwrap(),
+        );
+        let regular: crate::api::SystemInfo = get_info(regular_auth)
+            .await
+            .json();
+        assert_eq!(regular.program_data_path, None);
     }
 
     // --- GET /system/configuration ---

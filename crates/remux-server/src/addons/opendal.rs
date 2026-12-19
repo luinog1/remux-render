@@ -19,6 +19,7 @@ use super::{
 };
 use crate::{
     AppContext, addons::Addon, common, db, sdks, services::MediaResolveService,
+    tasks::LibraryChange,
 };
 
 // ---------------------------------------------------------------------------
@@ -479,7 +480,8 @@ impl CatalogAddon for OpendalAddon {
             OpendalKind::Episode => {
                 sqlx::query_as::<_, (String, Option<String>)>(
                     "SELECT DISTINCT imdb_id, title FROM opendal_files \
-                     WHERE addon_id = ? AND media_kind = 'episode' AND imdb_id IS NOT NULL",
+                     WHERE addon_id = ? AND media_kind = 'episode' AND imdb_id IS NOT NULL \
+                     AND (season IS NOT NULL OR episode IS NOT NULL)",
                 )
                 .bind(self.addon_id)
                 .fetch_all(&ctx.db)
@@ -632,16 +634,16 @@ impl IndexAddon for OpendalAddon {
         ctx: &AppContext,
         addon: &Addon,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         let tmdb = common::tmdb_client(
             &ctx.db,
             &ctx.config
                 .tmdb_base_url,
         )
         .await;
-        scan_addon(ctx, &tmdb, addon).await?;
+        let change = scan_addon(ctx, &tmdb, addon).await?;
         progress.set(100.0);
-        Ok(())
+        Ok(change)
     }
 
     /// Row count from this addon's last completed scan. `None` when nothing
@@ -1186,10 +1188,43 @@ impl TreeAddon for OpendalAddon {
 const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "sup"];
 
 /// Extract the file stem (filename without the last extension).
-fn stem_without_ext(name: &str) -> String {
+fn stem_without_ext(name: &str) -> &str {
     match name.rsplit_once('.') {
-        Some((stem, _)) => stem.to_string(),
-        None => name.to_string(),
+        Some((stem, _)) => stem,
+        None => name,
+    }
+}
+
+/// Whether a video file belongs to the other video kind, so a movie addon and a
+/// series addon can share one root that holds both. A series addon leaves out a
+/// file with neither a season nor an episode number (a movie: it could never be
+/// matched to an episode, but its title would still add a series to the
+/// catalog); a movie addon leaves out a file with both (an episode).
+fn is_other_kind(media_kind: OpendalKind, name: &str) -> bool {
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    match media_kind {
+        OpendalKind::Episode => {
+            let parsed = common::hunch().run(stem);
+            parsed
+                .season()
+                .is_none()
+                && parsed
+                    .episode()
+                    .is_none()
+        }
+        OpendalKind::Movie => {
+            let parsed = common::hunch().run(stem);
+            parsed
+                .season()
+                .is_some()
+                && parsed
+                    .episode()
+                    .is_some()
+        }
+        OpendalKind::Track | OpendalKind::Subtitle => false,
     }
 }
 
@@ -1235,22 +1270,20 @@ fn split_subtitle_stem(stem: &str) -> (String, Option<String>, bool, bool) {
     let mut is_hi = false;
 
     while suffix_start > 0 {
-        match parts[suffix_start - 1]
-            .to_ascii_lowercase()
-            .as_str()
+        let part = parts[suffix_start - 1];
+        if part.eq_ignore_ascii_case("forced") {
+            is_forced = true;
+            suffix_start -= 1;
+        } else if part.eq_ignore_ascii_case("hi")
+            || part.eq_ignore_ascii_case("sdh")
+            || part.eq_ignore_ascii_case("cc")
         {
-            "forced" => {
-                is_forced = true;
-                suffix_start -= 1;
-            }
-            "hi" | "sdh" | "cc" => {
-                is_hi = true;
-                suffix_start -= 1;
-            }
-            "default" => {
-                suffix_start -= 1;
-            }
-            _ => break,
+            is_hi = true;
+            suffix_start -= 1;
+        } else if part.eq_ignore_ascii_case("default") {
+            suffix_start -= 1;
+        } else {
+            break;
         }
     }
 
@@ -1368,7 +1401,8 @@ async fn scan_addon(
     ctx: &AppContext,
     tmdb: &Option<sdks::RestClient<sdks::BearerAuth>>,
     addon: &Addon,
-) -> Result<()> {
+) -> Result<LibraryChange> {
+    let before = index_row_count(ctx, addon.id).await?;
     let cfg = addon
         .preset
         .config
@@ -1465,17 +1499,52 @@ async fn scan_addon(
         IncrementalIndex::load(ctx, addon.id).await?
     };
 
+    // Stored-path prefixes of the configured paths that could not be listed in
+    // full. Their rows are kept instead of pruned: a failed listing says nothing
+    // about which files are gone.
+    let mut failed_roots: Vec<String> = Vec::new();
+
     for (operator, list_from, path_prefix) in scan_roots {
-        let (mut single, mut lister) = open_scan_source(
+        let root = if is_local {
+            path_prefix
+                .trim_end_matches('/')
+                .to_string()
+        } else {
+            list_from
+                .trim_matches('/')
+                .to_string()
+        };
+        let (mut single, mut lister) = match open_scan_source(
             &operator,
             &list_from,
             is_local,
             incremental.as_ref(),
             &mut seen_ids,
         )
-        .await?;
+        .await
+        {
+            Ok(source) => source,
+            Err(e) => {
+                warn!(addon = %addon.name, path = %list_from, error = %e, "opendal: listing failed, skipping path");
+                failed_roots.push(root);
+                continue;
+            }
+        };
 
-        while let Some(entry) = next_scan_entry(&mut single, &mut lister).await? {
+        loop {
+            // A lister ends after its first error, so after one this either moves
+            // on to the next folder of an incremental walk or ends this path.
+            let entry = match next_scan_entry(&mut single, &mut lister).await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(e) => {
+                    warn!(addon = %addon.name, path = %list_from, error = %e, "opendal: listing failed, keeping this path's rows");
+                    if !failed_roots.contains(&root) {
+                        failed_roots.push(root.clone());
+                    }
+                    continue;
+                }
+            };
             // The lister classifies entries from a raw readdir() call, which does not
             // follow symlinks and reports them as EntryMode::Unknown. Resolve those
             // via stat() (which does follow symlinks) so symlinked media files staged
@@ -1494,11 +1563,9 @@ async fn scan_addon(
                 continue;
             }
 
-            let entry_rel = entry
-                .path()
-                .to_string();
+            let entry_rel = entry.path();
             let path = if path_prefix.is_empty() {
-                entry_rel.clone()
+                entry_rel.to_string()
             } else {
                 format!(
                     "{}/{}",
@@ -1506,14 +1573,12 @@ async fn scan_addon(
                     entry_rel.trim_start_matches('/')
                 )
             };
-            let name = entry
-                .name()
-                .to_string();
-            let ext = std::path::Path::new(&name)
+            let name = entry.name();
+            let ext = std::path::Path::new(name)
                 .extension()
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
-                .to_lowercase();
+                .to_ascii_lowercase();
 
             // Subtitle files are linked to their video once the whole listing
             // has been seen, whatever order the two were listed in.
@@ -1521,7 +1586,7 @@ async fn scan_addon(
                 pending_subs.push(PendingSub {
                     dir: parent_dir(&path),
                     path,
-                    name,
+                    name: name.to_string(),
                 });
                 continue;
             }
@@ -1572,48 +1637,54 @@ async fn scan_addon(
                 "-extra",
                 "-other",
             ];
-            let path_components: Vec<&str> = entry_rel
+            let dir_part = entry_rel
                 .trim_end_matches('/')
+                .rsplit_once('/')
+                .map_or("", |(dir, _)| dir);
+            if dir_part
                 .split('/')
-                .collect();
-            let dir_components = path_components
-                .len()
-                .saturating_sub(1);
-            if path_components[..dir_components]
-                .iter()
                 .any(|c| {
-                    let lower = c.to_lowercase();
-                    let normalized = lower.trim_matches(|ch: char| {
+                    let normalized = c.trim_matches(|ch: char| {
                         ch == '.' || ch == '[' || ch == ']' || ch.is_whitespace()
                     });
                     SKIP_DIRS
                         .iter()
-                        .any(|s| normalized == *s)
+                        .any(|s| normalized.eq_ignore_ascii_case(s))
                 })
             {
                 debug!(path, "opendal: skipping file in special-feature subdir");
                 continue;
             }
-            let stem_lower = std::path::Path::new(&name)
+            let stem = std::path::Path::new(name)
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if SKIP_STEMS.contains(&stem_lower.as_str())
+                .unwrap_or("");
+            if SKIP_STEMS
+                .iter()
+                .any(|s| stem.eq_ignore_ascii_case(s))
                 || SKIP_SUFFIXES
                     .iter()
-                    .any(|s| stem_lower.ends_with(s))
+                    .any(|s| {
+                        stem.len() >= s.len()
+                            && stem
+                                .get(stem.len() - s.len()..)
+                                .is_some_and(|tail| tail.eq_ignore_ascii_case(s))
+                    })
             {
                 debug!(path, "opendal: skipping extra file by filename");
                 continue;
             }
 
+            if is_other_kind(media_kind, name) {
+                debug!(path, kind = %media_kind, "opendal: video is not of this addon's kind, skipping");
+                continue;
+            }
             let row_id = common::get_stable_uuid(format!("{}:{}", addon.id, path));
             seen_ids.push(row_id);
 
             let stored_path: String = if ext == "strm" {
                 match operator
-                    .read(&entry_rel)
+                    .read(entry_rel)
                     .await
                 {
                     Ok(buf) => {
@@ -1635,10 +1706,10 @@ async fn scan_addon(
                 path.clone()
             };
 
-            let stem = std::path::Path::new(&name)
+            let stem = std::path::Path::new(name)
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .unwrap_or(&name)
+                .unwrap_or(name)
                 .to_string();
 
             let jellyfin_ids = db::ExternalIds::from_path(&path);
@@ -1661,7 +1732,7 @@ async fn scan_addon(
                     } else {
                         stem.clone()
                     };
-                    let parsed = hunch::hunch(&clean_stem);
+                    let parsed = common::hunch().run(&clean_stem);
                     let title = parsed
                         .title()
                         .unwrap_or(clean_stem.as_str())
@@ -1669,7 +1740,7 @@ async fn scan_addon(
                     (Some(title), None, None, track_number, None, None)
                 }
                 OpendalKind::Episode => {
-                    let parsed = hunch::hunch(&stem);
+                    let parsed = common::hunch().run(&stem);
                     let season = parsed
                         .season()
                         .map(|s| s as i64);
@@ -1691,9 +1762,16 @@ async fn scan_addon(
                                 .map(|y| y as i64);
                             (t.to_string(), year)
                         }
-                        None if path_components.len() >= 2 => {
-                            let series_dir = path_components[0];
-                            let dir_parsed = hunch::hunch(series_dir);
+                        None if entry_rel
+                            .trim_end_matches('/')
+                            .contains('/') =>
+                        {
+                            let series_dir = entry_rel
+                                .trim_end_matches('/')
+                                .split('/')
+                                .next()
+                                .unwrap_or(entry_rel);
+                            let dir_parsed = common::hunch().run(series_dir);
                             let title = dir_parsed
                                 .title()
                                 .filter(|t| !t.is_empty())
@@ -1755,7 +1833,7 @@ async fn scan_addon(
                 }
                 _ => {
                     // movie
-                    let parsed = hunch::hunch(&stem);
+                    let parsed = common::hunch().run(&stem);
                     let year = parsed
                         .year()
                         .map(|y| y as i64);
@@ -1876,7 +1954,7 @@ async fn scan_addon(
             .bind(addon.id)
             .bind(media_kind.as_ref())
             .bind(&stored_path)
-            .bind(&name)
+            .bind(name)
             .bind(title.as_deref())
             .bind(imdb_id.as_deref())
             .bind(season)
@@ -1966,7 +2044,7 @@ async fn scan_addon(
             .get(&(dir.clone(), stem.to_lowercase()))
             .or_else(|| videos.get(&(dir.clone(), base_stem.to_lowercase())));
         let jellyfin_ids = db::ExternalIds::from_path(&path);
-        let parsed = hunch::hunch(&base_stem);
+        let parsed = common::hunch().run(&base_stem);
 
         let (imdb_id, season, episode, year, title_str) = if let Some(video) = sibling {
             (
@@ -2121,17 +2199,39 @@ async fn scan_addon(
         upserted += 1;
     }
 
+    if !failed_roots.is_empty() {
+        seen_ids.extend(rows_under(ctx, addon.id, &failed_roots).await?);
+    }
     let deleted = prune_stale_paths(ctx, addon.id, &seen_ids).await?;
     run_probe_jobs(ctx, addon, probe_jobs).await;
+
+    // Rows are only ever pruned or added (an upsert keeps the count), so
+    // with nothing pruned an unchanged count means no file was added.
+    let change = LibraryChange::from(
+        deleted > 0 || index_row_count(ctx, addon.id).await? != before,
+    );
 
     info!(
         addon = %addon.name,
         upserted,
         deleted,
+        ?change,
         "opendal: scan complete"
     );
 
-    Ok(())
+    Ok(change)
+}
+
+/// Row count of an addon's index. Every scan rewrites every row it sees, so
+/// this is what tells a scan that found new files from one that found the
+/// same files again.
+async fn index_row_count(ctx: &AppContext, addon_id: Uuid) -> Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT COUNT(*) FROM opendal_files WHERE addon_id = ?")
+            .bind(addon_id)
+            .fetch_one(&ctx.db)
+            .await?,
+    )
 }
 
 /// Identifies the exact file content a probe was taken from. For `.strm` files
@@ -2334,6 +2434,27 @@ fn webdav_dir_path(path: &str) -> String {
     }
 }
 
+/// Whether a configured WebDAV path can name a single media file. Only such a path
+/// is checked with a depth-0 PROPFIND: some servers answer that request on a folder
+/// with the props of a file inside it, which made the folder look like a file and
+/// left it unindexed.
+fn has_media_extension(path: &str) -> bool {
+    let name = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| {
+            ext == "strm"
+                || remux_sdks::remux::VideoContainer::parse_known(&ext).is_some()
+                || remux_sdks::remux::AudioContainer::parse_known(&ext).is_some()
+        })
+}
+
 /// An entry produced by a scan: either from a lister or a path that is a single file.
 struct ScanEntry {
     path: String,
@@ -2501,6 +2622,7 @@ async fn open_scan_source(
     }
     let dir = webdav_dir_path(list_from);
     if dir != "/"
+        && has_media_extension(&dir)
         && let Ok(meta) = operator
             .stat(dir.trim_end_matches('/'))
             .await
@@ -2669,6 +2791,32 @@ async fn fetch_existing_imdb(
     .fetch_optional(&ctx.db)
     .await?
     .flatten())
+}
+
+/// Ids of the addon's rows stored below any of `roots` (an empty root is the whole
+/// share). Rows of `.strm` files store their target URL, so they cannot be placed
+/// under a folder and are always included.
+async fn rows_under(
+    ctx: &AppContext,
+    addon_id: Uuid,
+    roots: &[String],
+) -> Result<Vec<Uuid>> {
+    let rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, path FROM opendal_files WHERE addon_id = ?")
+            .bind(addon_id)
+            .fetch_all(&ctx.db)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, path)| {
+            path.starts_with("http://")
+                || path.starts_with("https://")
+                || roots
+                    .iter()
+                    .any(|root| path.starts_with(root.as_str()))
+        })
+        .map(|(id, _)| id)
+        .collect())
 }
 
 async fn prune_stale_paths(
@@ -3064,6 +3212,67 @@ mod tests {
         );
     }
 
+    // Some servers answer a depth-0 PROPFIND on a folder with the props of a file
+    // inside it. The folder must still be listed, not taken for that one file.
+    #[tokio::test]
+    async fn webdav_folder_path_is_listed_when_the_server_stats_it_as_a_file() {
+        let (base, _hits) = mock_webdav(vec![
+            (
+                "/Movie.2024.1080p.x265",
+                propfind_body(&[("/Movie.2024.1080p.x265/m.mkv", false)]),
+            ),
+            (
+                "/Movie.2024.1080p.x265/",
+                propfind_body(&[
+                    ("/Movie.2024.1080p.x265/", true),
+                    ("/Movie.2024.1080p.x265/m.mkv", false),
+                ]),
+            ),
+        ])
+        .await;
+        let op = opendal::Operator::new(
+            opendal::services::Webdav::default().endpoint(&base),
+        )
+        .unwrap()
+        .finish();
+
+        let (mut single, mut lister) = open_scan_source(
+            &op,
+            "/Movie.2024.1080p.x265/",
+            false,
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        let mut seen = Vec::new();
+        while let Some(e) = next_scan_entry(&mut single, &mut lister)
+            .await
+            .unwrap()
+        {
+            if e.metadata()
+                .mode()
+                == EntryMode::FILE
+            {
+                seen.push(
+                    e.path()
+                        .to_string(),
+                );
+            }
+        }
+        assert_eq!(seen, vec!["Movie.2024.1080p.x265/m.mkv"]);
+    }
+
+    #[test]
+    fn only_paths_with_a_media_extension_can_be_single_files() {
+        assert!(has_media_extension("/a/Movie (2024).mkv/"));
+        assert!(has_media_extension("/b.MP4"));
+        assert!(has_media_extension("/c.strm"));
+        assert!(!has_media_extension("/Movie.2024.1080p.x265/"));
+        assert!(!has_media_extension("/Movie 2009 DTS-HD MA 5.1 x265-E/"));
+        assert!(!has_media_extension("/"));
+    }
+
     fn tmdb_test_client(base_url: &str) -> Option<sdks::RestClient<sdks::BearerAuth>> {
         Some(
             sdks::RestClient::new(base_url)
@@ -3138,7 +3347,7 @@ mod tests {
                 .into(),
             },
             resources: vec![ResourceType::Stream, ResourceType::Catalog],
-            types: vec![],
+            types: None,
             enabled: true,
             priority: 0,
             system: false,
@@ -3182,6 +3391,76 @@ mod tests {
             .unwrap();
             std::fs::write(&full, content).unwrap();
         }
+    }
+
+    /// A rescan that finds the same files reports no change, so the task
+    /// running it doesn't make clients refetch; an added or removed file does.
+    #[tokio::test]
+    async fn rescan_reports_whether_the_index_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir
+            .path()
+            .join("[imdbid-tt0133093] The Matrix (1999).mkv");
+        std::fs::write(&first, b"fake").unwrap();
+
+        let (_, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let (addon, db_addon) = make_local_addon(ctx, dir.path(), "movie").await;
+        let scan = || addon.refresh_index(ctx, &db_addon, noop_progress());
+
+        assert_eq!(
+            scan()
+                .await
+                .unwrap(),
+            LibraryChange::Changed,
+            "first scan"
+        );
+        assert_eq!(
+            scan()
+                .await
+                .unwrap(),
+            LibraryChange::Unchanged,
+            "same files"
+        );
+
+        std::fs::write(
+            dir.path()
+                .join("[imdbid-tt0816692] Interstellar (2014).mkv"),
+            b"fake",
+        )
+        .unwrap();
+        assert_eq!(
+            scan()
+                .await
+                .unwrap(),
+            LibraryChange::Changed,
+            "added file"
+        );
+        assert_eq!(
+            scan()
+                .await
+                .unwrap(),
+            LibraryChange::Unchanged,
+            "same files"
+        );
+
+        std::fs::remove_file(&first).unwrap();
+        assert_eq!(
+            scan()
+                .await
+                .unwrap(),
+            LibraryChange::Changed,
+            "removed file"
+        );
+        assert_eq!(
+            scan()
+                .await
+                .unwrap(),
+            LibraryChange::Unchanged,
+            "same files"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3856,6 +4135,92 @@ mod tests {
     // Non-video files (e.g. thumbnails) must be silently skipped — no error,
     // no opendal_files row.
     // ---------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn opendal_mixed_root_each_kind_indexes_only_its_own_videos() {
+        let dir = tempfile::tempdir().unwrap();
+        for rel in [
+            "[imdbid-tt0094012] Spaceballs (1987)/Spaceballs.1987.1080p.BluRay.mkv",
+            "[imdbid-tt0903747] Breaking Bad/Season 01/Breaking.Bad.S01E01.720p.BluRay.mkv",
+            "[imdbid-tt0903747] Breaking Bad/Season 01/Breaking.Bad.1x02.720p.BluRay.mkv",
+        ] {
+            let full = dir
+                .path()
+                .join(rel);
+            std::fs::create_dir_all(
+                full.parent()
+                    .unwrap(),
+            )
+            .unwrap();
+            std::fs::write(&full, b"fake").unwrap();
+        }
+
+        let (_, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+
+        let (shows, shows_row) = make_local_addon(ctx, dir.path(), "episode").await;
+        shows
+            .refresh_index(ctx, &shows_row, noop_progress())
+            .await
+            .unwrap();
+        let (movies, movies_row) = make_local_addon(ctx, dir.path(), "movie").await;
+        movies
+            .refresh_index(ctx, &movies_row, noop_progress())
+            .await
+            .unwrap();
+
+        let rows = |id: Uuid| {
+            sqlx::query_scalar::<_, String>(
+                "SELECT imdb_id FROM opendal_files WHERE addon_id = ? ORDER BY path",
+            )
+            .bind(id)
+            .fetch_all(&ctx.db)
+        };
+        assert_eq!(
+            rows(shows_row.id)
+                .await
+                .unwrap(),
+            vec!["tt0903747", "tt0903747"],
+            "the series addon must leave the movie out"
+        );
+        assert_eq!(
+            rows(movies_row.id)
+                .await
+                .unwrap(),
+            vec!["tt0094012"],
+            "the movie addon must leave the episodes out"
+        );
+
+        // A movie indexed as an episode before this fix must not add a series
+        // to the catalog until the next scan of its folder removes it.
+        sqlx::query(
+            "INSERT INTO opendal_files (id, addon_id, media_kind, path, name, title, imdb_id, scanned_at) \
+             VALUES (?, ?, 'episode', 'Old/Old.Movie.2001.mkv', 'Old.Movie.2001.mkv', 'Old Movie', 'tt0000001', '2026-01-01')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(shows_row.id)
+        .execute(&ctx.db)
+        .await
+        .unwrap();
+        let series: Vec<db::Media> = shows
+            .catalog_stream(ctx, "files")
+            .await
+            .unwrap()
+            .unwrap()
+            .collect()
+            .await;
+        let imdbs: Vec<_> = series
+            .iter()
+            .filter_map(|s| {
+                s.external_ids
+                    .imdb
+                    .as_deref()
+            })
+            .collect();
+        assert_eq!(imdbs, vec!["tt0903747"]);
+    }
 
     #[tokio::test]
     async fn opendal_local_skips_thumbnail_jpg() {
@@ -4728,18 +5093,18 @@ mod tests {
     #[tokio::test]
     async fn opendal_movie_scan_asks_a_missing_tmdb_id_once() {
         let dir = tempfile::tempdir().unwrap();
-        for e in 1..=3 {
+        for quality in ["720p", "1080p", "2160p"] {
             let full = dir
                 .path()
                 .join(format!(
-                    "Some Show (2005) [tmdbid-2710]/Season 01/Some.Show.S01E0{e}.mkv"
+                    "Some Movie (2005) [tmdbid-2710]/Some.Movie.2005.{quality}.mkv"
                 ));
             std::fs::create_dir_all(
                 full.parent()
                     .unwrap(),
             )
             .unwrap();
-            std::fs::write(&full, b"fake ep").unwrap();
+            std::fs::write(&full, b"fake").unwrap();
         }
 
         let tmdb = httpmock::MockServer::start();
@@ -6060,6 +6425,8 @@ mod tests {
             enabled: true,
             max_items: None,
             tags: vec![],
+            collection: false,
+            window: None,
         };
         db::Media {
             id: collection_id,
@@ -6262,7 +6629,7 @@ mod tests {
                 .into(),
             },
             resources: vec![ResourceType::Stream, ResourceType::Catalog],
-            types: vec![],
+            types: None,
             enabled: true,
             priority: 0,
             system: false,
@@ -6379,6 +6746,79 @@ mod tests {
         assert_eq!(
             indexed_paths(&guard.0, &addon).await,
             vec!["A/[imdbid-tt0133093] The Matrix (1999).mkv".to_string()]
+        );
+    }
+
+    /// What a TorBox WebDAV share answers for a folder that no longer exists:
+    /// a 207 whose only response has a status but no propstat.
+    const NO_PROPSTAT: &str = r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/</D:href><D:status>HTTP/1.1 200 OK</D:status></D:response></D:multistatus>"#;
+
+    #[tokio::test]
+    async fn webdav_scan_survives_a_folder_that_fails_to_list() {
+        let (guard, addon, routes, _hits) = scanned_share().await;
+        // A changed and is walked again, but its listing can't be read; C is new.
+        let a = set_dav_dir(&routes, "A", FUTURE, &[MOVIE]);
+        let b = set_dav_dir(&routes, "B", OLD, &[MOVIE2]);
+        let c = set_dav_dir(&routes, "C", OLD, &[MOVIE]);
+        routes
+            .lock()
+            .unwrap()
+            .insert("/A/".to_string(), NO_PROPSTAT.to_string());
+        set_dav_root(&routes, &[a, b, c]);
+        scan_addon(&guard.0, &None, &addon)
+            .await
+            .unwrap();
+        assert_eq!(
+            indexed_paths(&guard.0, &addon).await,
+            vec![
+                "A/[imdbid-tt0133093] The Matrix (1999).mkv".to_string(),
+                "B/[imdbid-tt0106977] Heat (1995).mkv".to_string(),
+                "C/[imdbid-tt0133093] The Matrix (1999).mkv".to_string(),
+            ],
+            "the folders after the failing one are indexed, and the failing one keeps its rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn webdav_scan_survives_a_configured_path_that_fails_to_list() {
+        let (base, routes, _hits) = mutable_webdav().await;
+        set_dav_dir(&routes, "A", OLD, &[MOVIE]);
+        set_dav_dir(&routes, "B", OLD, &[MOVIE2]);
+        let (_, guard) = new_test_server()
+            .await
+            .unwrap();
+        let mut addon = make_webdav_addon(&guard.0, &base).await;
+        addon
+            .preset
+            .config = serde_json::json!({
+            "media_kind": "movie",
+            "endpoint": base,
+            "paths": ["/A/", "/B/"],
+        })
+        .into();
+        scan_addon(&guard.0, &None, &addon)
+            .await
+            .unwrap();
+        assert_eq!(
+            indexed_paths(&guard.0, &addon)
+                .await
+                .len(),
+            2
+        );
+
+        // A is gone and answers without a propstat; B lost its file.
+        routes
+            .lock()
+            .unwrap()
+            .insert("/A/".to_string(), NO_PROPSTAT.to_string());
+        set_dav_dir(&routes, "B", OLD, &[]);
+        scan_addon(&guard.0, &None, &addon)
+            .await
+            .unwrap();
+        assert_eq!(
+            indexed_paths(&guard.0, &addon).await,
+            vec!["A/[imdbid-tt0133093] The Matrix (1999).mkv".to_string()],
+            "B is still pruned, A keeps its row until it lists again"
         );
     }
 

@@ -18,6 +18,7 @@ pub mod livetv;
 pub mod localization;
 pub mod logs;
 pub mod lyrics;
+pub mod media_trackers;
 pub mod metadata;
 pub mod movies;
 pub mod music;
@@ -35,6 +36,7 @@ pub mod stream_group;
 pub mod subtitles;
 pub mod system;
 pub mod tasks;
+pub mod tmdb;
 pub mod users;
 pub mod webhooks;
 

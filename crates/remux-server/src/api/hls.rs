@@ -24,6 +24,7 @@ use crate::{
     playback::{
         codec::CodecTarget,
         decision::{PlaybackPermissions, audio_is_passthrough, selected_audio_stream},
+        engine::InputTrack,
         hw_accel,
         session::{SegmentContainer, TranscodeSession, TranscodeState},
     },
@@ -38,13 +39,6 @@ enum HlsSessionResult {
 
 /// Shared session setup: look up or create the transcode session for an HLS
 /// request. Returns the session handle and the resolved play_session_id.
-/// Whether a request for `requested_start_secs` on a running transcode is a
-/// seek. A live stream has nothing to seek to, and a player refreshing its
-/// playlist repeats the URL it started with: neither is one.
-fn is_seek(requested_start_secs: u32, is_live: bool, running_start_secs: u32) -> bool {
-    !is_live && requested_start_secs != running_start_secs
-}
-
 /// A picked version held as the item id plays its owner with that version as
 /// the source, same as PlaybackInfo and the static stream.
 async fn version_as_source(
@@ -65,6 +59,28 @@ async fn version_as_source(
     .await;
     q.media_source_id = media_source_id;
     id
+}
+
+/// Segment length for a request that names none, as in Jellyfin's
+/// `StreamState.SegmentLength`: 3 s when the video is transcoded, 6 s when it
+/// is copied. The first segment is written whole before it is served, so its
+/// length is a floor under time to first frame. A copy can only cut on the
+/// source's keyframes, so a shorter target buys little there.
+fn default_segment_length(video_codec: &crate::playback::codec::CodecTarget) -> u32 {
+    if video_codec.is_copy() { 6 } else { 3 }
+}
+
+/// Whether a session's ffmpeg starts with the playlist request rather than
+/// waiting for its first segment request.
+///
+/// Live has no first segment to wait for. A recorded TS session waits for the
+/// segment, because the segment URL's `runtimeTicks` is what tells us where to
+/// start. An fMP4 client asks for `init.mp4` (the `EXT-X-MAP`) before any
+/// media segment, so a recorded fMP4 session has to start here too: otherwise
+/// the init file waits out `init_wait` for an ffmpeg no segment request has
+/// started and answers 404, and no segment request follows.
+fn starts_on_playlist(is_live: bool, use_fmp4: bool) -> bool {
+    is_live || use_fmp4
 }
 
 async fn create_hls_session(
@@ -114,9 +130,12 @@ async fn create_hls_session(
         video_codec_raw,
         &audio_codec_raw,
         false,
-        q.subtitle_method == Some(api::SubtitleDeliveryMethod::Encode)
-            && q.subtitle_stream_index
-                .is_some_and(|index| index >= 0),
+        burn_subtitle_requested(
+            video_codec_raw,
+            q.subtitle_method == Some(api::SubtitleDeliveryMethod::Encode)
+                && q.subtitle_stream_index
+                    .is_some_and(|index| index >= 0),
+        ),
     );
 
     if resolved_codecs.direct_play_only {
@@ -138,50 +157,14 @@ async fn create_hls_session(
     let burn_subtitle = resolved_codecs.burn_subtitle;
     let segment_length = q
         .segment_length
-        .unwrap_or(6) as u32;
+        .map_or_else(|| default_segment_length(&video_codec), |secs| secs as u32);
 
-    // Look up existing session or create a new one.
-    // When the client seeks it sends the same PlaySessionId but with a new
-    // StartTimeTicks.  In that case we must stop the old transcode job and
-    // restart from the requested position — otherwise the player waits for
-    // segments that the old job will never produce at the new offset.
-    let requested_start_secs = q
-        .start_time_ticks
-        .filter(|&t| t > 0)
-        .map(|t| (t / 10_000_000) as u32);
-    if let Some(requested_start_secs) = requested_start_secs {
-        if let Some(existing) = state
-            .ctx
-            .sessions
-            .get_transcode(&play_session_id)
-        {
-            let (is_live, running_start_secs) = {
-                let s = existing
-                    .read()
-                    .await;
-                (s.is_live, s.start_time_secs)
-            };
-            if !is_seek(requested_start_secs, is_live, running_start_secs) {
-                debug!(
-                    play_session_id = %play_session_id,
-                    start_time_ticks = ?q.start_time_ticks,
-                    is_live,
-                    "keeping the running transcode"
-                );
-            } else {
-                debug!(
-                    play_session_id = %play_session_id,
-                    start_time_ticks = ?q.start_time_ticks,
-                    "seek detected — stopping old transcode session and restarting"
-                );
-                state
-                    .ctx
-                    .sessions
-                    .stop_transcode(&play_session_id)
-                    .await;
-            }
-        }
-    }
+    // A playlist request never starts or moves the transcode. `StartTimeTicks`
+    // is the client's resume position, not a new start: the playlist is always
+    // the full-length one from segment 0, and the first segment request decides
+    // where ffmpeg starts (see `transcode_needs_restart`). Starting it here
+    // would make a client that ignores `EXT-X-START` start at 0 and then seek,
+    // restarting ffmpeg twice per attempt.
     // Burned-in subtitles are part of the video, so a different track (or
     // turning them off) needs a new transcode; a seek check alone misses it
     // for live, which ignores the start time.
@@ -249,12 +232,26 @@ async fn create_hls_session(
         let mut resolved_media = media.clone();
         if resolved_media.kind == db::MediaKind::StreamGroup {
             let gid = resolved_media.id;
+            let scope = state
+                .ctx
+                .addons
+                .stream_scope(
+                    &state
+                        .ctx
+                        .db,
+                    Some(
+                        auth.user
+                            .id,
+                    ),
+                )
+                .await;
             let candidates = db::StreamGroup::streams_for(
                 &state
                     .ctx
                     .db,
                 &gid,
                 &id,
+                Some(scope),
             )
             .await?;
             resolved_media = candidates
@@ -274,6 +271,21 @@ async fn create_hls_session(
         {
             return Err(anyhow::anyhow!("not found").context_not_found("not found"));
         }
+        resolved_media.stream_scope = Some(
+            state
+                .ctx
+                .addons
+                .stream_scope(
+                    &state
+                        .ctx
+                        .db,
+                    Some(
+                        auth.user
+                            .id,
+                    ),
+                )
+                .await,
+        );
         if matches!(
             resolved_media.kind,
             db::MediaKind::Movie | db::MediaKind::Episode
@@ -386,6 +398,23 @@ async fn create_hls_session(
                         .map(i64::from),
                 )
             });
+        // ffmpeg maps the probed streams by their place in the file, never
+        // by the client's index (see `InputTrack`).
+        let audio_track = resolved_media
+            .probe_data
+            .as_ref()
+            .zip(source_audio)
+            .and_then(|(probe, audio)| InputTrack::of(probe, audio));
+        let subtitle_track = resolved_media
+            .probe_data
+            .as_ref()
+            .and_then(|probe| {
+                InputTrack::subtitle(
+                    probe,
+                    q.subtitle_stream_index
+                        .map(i64::from),
+                )
+            });
         let source_audio_codec = source_audio.and_then(|s| {
             s.codec
                 .clone()
@@ -405,14 +434,26 @@ async fn create_hls_session(
         let client_profile = auth
             .device
             .parsed_device_profile();
-        let hevc_in_ts = client_profile
-            .as_ref()
-            .is_some_and(client_wants_hevc_in_ts);
-        let segment_container = SegmentContainer::for_codecs(
-            video_codec.is_copy(),
-            source_video_codec.as_deref(),
-            hevc_in_ts,
-        );
+        // The container PlaybackInfo chose travels on the URL, as in
+        // Jellyfin; a URL without one gets the same choice from the profile.
+        let segment_container = q
+            .segment_container
+            .as_deref()
+            .and_then(SegmentContainer::from_query)
+            .filter(|_| !is_live)
+            .unwrap_or_else(|| {
+                SegmentContainer::for_client(
+                    client_profile.as_ref(),
+                    video_codec.is_copy(),
+                    source_video_codec.as_deref(),
+                    audio_codec.is_copy(),
+                    source_audio.and_then(|s| {
+                        s.codec
+                            .as_deref()
+                    }),
+                    is_live,
+                )
+            });
         let hls_profile = client_profile
             .as_ref()
             .and_then(|p| hls_transcoding_profile(p, segment_container));
@@ -579,6 +620,9 @@ async fn create_hls_session(
                 s.profile
                     .clone()
             });
+        let source_video_bit_depth = source_video_stream
+            .as_ref()
+            .and_then(|s| crate::playback::probe::stream_bit_depth(s));
         let source_video_level = source_video_stream
             .as_ref()
             .and_then(|s| s.level);
@@ -607,18 +651,15 @@ async fn create_hls_session(
         let session_video_bitrate = if video_codec.is_copy() {
             None
         } else {
-            resolved_media
-                .probe_data
-                .as_ref()
-                .and_then(|p| p.video_bitrate())
-                .map(|b| {
-                    let source = b as u32;
-                    let target = q
-                        .video_bit_rate
-                        .map_or(source, |v| source.min(v as u32));
-                    q.max_streaming_bitrate
-                        .map_or(target, |c| target.min(c as u32))
-                })
+            Some(crate::playback::engine::effective_video_bitrate(
+                resolved_media
+                    .probe_data
+                    .as_ref()
+                    .and_then(|p| p.video_bitrate()),
+                q.video_bit_rate
+                    .map(i64::from),
+                q.max_streaming_bitrate,
+            ))
         };
         let session_hw_accel = if video_codec.is_copy() {
             None
@@ -675,7 +716,17 @@ async fn create_hls_session(
                 .await;
             session.audio_channels = audio_channels;
             session.source_audio_index = source_audio.map(|s| s.index as i32);
-            session.hevc_in_ts = hevc_in_ts;
+            session.audio_track = audio_track;
+            session.subtitle_track = subtitle_track;
+            session.segment_container = Some(segment_container);
+            session.input_is_hls = resolved_media.probes_as_hls();
+            session.source_video_bit_depth = source_video_bit_depth;
+            session.max_width = q
+                .max_width
+                .map(|v| v as u32);
+            session.max_height = q
+                .max_height
+                .map(|v| v as u32);
         }
         if !state
             .ctx
@@ -693,11 +744,14 @@ async fn create_hls_session(
                 .context_internal("server is shutting down"));
         }
 
-        // Start transcoding in background
+        // A recorded title starts on its first segment request (see
+        // `transcode_needs_restart`), which is where the resume position is
+        // known; a live stream has no first segment to wait for and starts now.
         let _session_clone = session.clone();
         let encoding_opts = encoding_opts_hls.clone();
         let params = crate::playback::engine::TranscodeParams {
             input_url,
+            input_is_hls: resolved_media.probes_as_hls(),
             output_dir: session
                 .read()
                 .await
@@ -706,36 +760,20 @@ async fn create_hls_session(
             video_codec: video_codec.clone(),
             audio_codec: audio_codec.clone(),
             segment_length,
-            start_time_ticks: if is_live { None } else { q.start_time_ticks },
+            start_time_ticks: None,
             max_width: q
                 .max_width
                 .map(|v| v as u32),
             max_height: q
                 .max_height
                 .map(|v| v as u32),
-            video_bitrate: resolved_media
-                .probe_data
-                .as_ref()
-                .and_then(|p| p.video_bitrate())
-                .map(|b| {
-                    let source = b as u32;
-                    let target = q
-                        .video_bit_rate
-                        .map_or(source, |v| source.min(v as u32));
-                    q.max_streaming_bitrate
-                        .map_or(target, |c| target.min(c as u32))
-                }),
+            video_bitrate: session_video_bitrate,
             audio_bitrate: q
                 .audio_bit_rate
                 .map(|v| v as u32),
             audio_channels,
-            audio_stream_index: q
-                .audio_stream_index
-                .map(|v| v as i32)
-                .filter(|&v| v >= 0),
-            subtitle_stream_index: q
-                .subtitle_stream_index
-                .map(|v| v as i32),
+            audio_track,
+            subtitle_track,
             burn_subtitle,
             subtitle_width: None,
             subtitle_height: None,
@@ -755,9 +793,17 @@ async fn create_hls_session(
                 .await
                 .hevc_copy_tag
                 .clone(),
-            hevc_in_ts,
+            segment_container: Some(segment_container),
             source_frame_rate,
-            accelerator: hw_accel::from_encoding_opts(&encoding_opts),
+            accelerator: hw_accel::for_source(
+                &encoding_opts,
+                session
+                    .read()
+                    .await
+                    .source_video_codec
+                    .as_deref(),
+                source_video_bit_depth,
+            ),
             source_video_range_type,
             enable_tonemapping: encoding_opts
                 .enable_tonemapping
@@ -809,7 +855,25 @@ async fn create_hls_session(
             .enable_video_transcoding
             .unwrap_or(true);
         let session_clone = session.clone();
+        let mut params = params;
+        let start_on_playlist = starts_on_playlist(
+            is_live,
+            session
+                .read()
+                .await
+                .use_fmp4(),
+        );
+        if start_on_playlist && !is_live {
+            // A recorded fMP4 session starts here, so the playlist's
+            // `StartTimeTicks` (the resume position) is where it has to
+            // start. A recorded TS session starts later, from the first
+            // segment request's `runtimeTicks`, and leaves this unset.
+            params.start_time_ticks = q.start_time_ticks;
+        }
         tokio::spawn(async move {
+            if !start_on_playlist {
+                return;
+            }
             let play_session_id = play_session_id_for_log;
             let start_secs = params
                 .start_time_ticks
@@ -863,6 +927,7 @@ async fn create_hls_session(
                     .source_audio_codec
                     .as_deref(),
             ),
+            progress: None,
         }
     };
     state
@@ -997,36 +1062,6 @@ fn resolve_hls_audio_codec(
     }
 }
 
-/// Whether the client takes HEVC in MPEG-TS HLS segments: it lists `hevc` in a
-/// TS HLS video profile and in no fMP4 one. jellyfin-web declares that for
-/// webOS and Tizen unless the user ticks "Prefer fMP4-HLS" (their native
-/// players stall on fMP4 HEVC). Every other client, and one with no stored
-/// profile, keeps fMP4, which iOS and the HLS spec require for HEVC.
-fn client_wants_hevc_in_ts(profile: &remux_sdks::remux::DeviceProfile) -> bool {
-    use remux_sdks::remux::{DlnaProfileType, TranscodingProtocol, VideoContainer};
-    let lists_hevc = |is_container: fn(&VideoContainer) -> bool| {
-        profile
-            .transcoding_profiles
-            .iter()
-            .filter(|p| {
-                matches!(p.type_, Some(DlnaProfileType::Video))
-                    && matches!(p.protocol, Some(TranscodingProtocol::Hls))
-                    && p.container
-                        .as_ref()
-                        .is_some_and(is_container)
-            })
-            .any(|p| {
-                p.video_codec
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|c| c.is_hevc())
-            })
-    };
-    lists_hevc(|c| matches!(c, VideoContainer::Ts))
-        && !lists_hevc(|c| matches!(c, VideoContainer::Mp4 | VideoContainer::M4v))
-}
-
 /// The transcoding profile the client declared for HLS in the segment
 /// container the session produces (`ts` or `mp4`), falling back to any HLS
 /// profile. A non-HLS profile (e.g. progressive mkv) says nothing about what
@@ -1064,7 +1099,7 @@ fn hls_transcoding_profile(
 /// can be copied into the segments. No list (or an empty one) means the client
 /// declared no restriction, and a source without a codec is left alone. A codec
 /// that cannot be recognised is not accepted when the client listed codecs.
-fn client_accepts_audio(
+pub(crate) fn client_accepts_audio(
     source_audio_codec: Option<&str>,
     client_audio_codecs: Option<&[AudioCodec]>,
 ) -> bool {
@@ -1272,12 +1307,64 @@ fn audio_track_changed(
     requested.is_some_and(|r| r >= 0) && session_index.or(mapped_index) != requested
 }
 
+/// Whether a subtitle should be burned into the video, which requires a video
+/// re-encode.
+///
+/// A `copy` request means copy: honouring `SubtitleMethod=Encode` there turns
+/// the original streams into a full transcode, and an AirPlay or HTML5 client
+/// that asked for the original streams has a receiver with nothing it can play.
+/// `build_hls_args` and `build_progressive_args` already ignore
+/// `burn_subtitle` for a copy video for the same reason, so only allow it when
+/// the client asked for an encode.
+pub(crate) fn burn_subtitle_requested(video_codec: &str, client_asked: bool) -> bool {
+    client_asked && !video_codec.eq_ignore_ascii_case("copy")
+}
+
 fn should_serve_ffmpeg_variant_playlist(
     is_live: bool,
     _use_fmp4: bool,
     _start_time_secs: u32,
 ) -> bool {
     is_live
+}
+
+/// Whether a missing segment means ffmpeg must (re)start there, the way
+/// Jellyfin does: the first request starts the transcode, a request behind the
+/// current position or more than `24 / segment_length` ahead restarts it, and
+/// anything else waits for the running one.
+fn transcode_needs_restart(
+    is_live: bool,
+    state: &TranscodeState,
+    current_idx: Option<u32>,
+    run_start_idx: u32,
+    requested_idx: u32,
+    segment_length: u32,
+) -> bool {
+    match current_idx {
+        // Nothing on disk yet. A recorded session that has never started is
+        // `Starting`; a running one is still buffering its first segment,
+        // `run_start_idx`. A request outside what that run will write restarts
+        // it there: Safari asks for segment 0 before seeking, even when the
+        // playlist request started an fMP4 run at the resume position, and
+        // waiting would hold it until the player gives up.
+        None => {
+            if is_live {
+                matches!(state, TranscodeState::Error(_) | TranscodeState::Complete)
+            } else {
+                !matches!(state, TranscodeState::Running)
+                    || requested_idx < run_start_idx
+                    || requested_idx - run_start_idx > 24 / segment_length.max(1)
+            }
+        }
+        Some(cur) if !is_live && requested_idx < cur => true, // seeking backward
+        Some(cur)
+            if !is_live
+                && requested_idx.saturating_sub(cur) > 24 / segment_length.max(1) =>
+        {
+            true
+        } // too far ahead
+        _ => false, // within range — just wait for ffmpeg
+    }
 }
 
 async fn variant_hls_video_inner(
@@ -1508,7 +1595,21 @@ async fn serve_file_with_length(
     content_type: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Body>> {
-    let file = tokio::fs::File::open(path).await?;
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        // A segment that is gone — not written yet, or cleaned up after a
+        // restart — is missing, not a server fault. A 500 tells the player the
+        // request is permanently broken, so it aborts the stream instead of
+        // retrying it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(
+                anyhow::anyhow!("not found").context_not_found("segment not found")
+            );
+        }
+        Err(e) => {
+            return Err(anyhow::Error::from(e).context_internal("segment read failed"));
+        }
+    };
     let meta = file
         .metadata()
         .await?;
@@ -1604,6 +1705,100 @@ async fn wait_for_file_ready(
     matches!(tokio::fs::metadata(path).await, Ok(m) if m.len() > 0)
 }
 
+/// Whether ffmpeg reports segment `idx` done: it has opened a later one,
+/// which it does only after closing this one, or the run has ended.
+fn segment_complete(opened: Option<u32>, idx: u32, state: &TranscodeState) -> bool {
+    opened.is_some_and(|newest| newest > idx)
+        || !matches!(state, TranscodeState::Starting | TranscodeState::Running)
+}
+
+/// Holds a segment request until the segment can be served: at once when
+/// ffmpeg reports it done ([`segment_complete`]), woken by ffmpeg's own
+/// report rather than a poll, or else once its size has held for two polls,
+/// as [`wait_for_file_ready`] does. ffmpeg closes a segment only when it
+/// reads the next keyframe, which over a stalling torrent can come seconds
+/// after the segment's last bytes are written; the size check serves those
+/// sooner. Without the report, a segment ffmpeg had long finished still
+/// waited out the two polls.
+async fn wait_for_segment(
+    path: &std::path::Path,
+    idx: u32,
+    segment_rx: &mut tokio::sync::watch::Receiver<Option<u32>>,
+    state_rx: &mut tokio::sync::watch::Receiver<TranscodeState>,
+    timeout: std::time::Duration,
+) -> bool {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(250);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_size: Option<u64> = None;
+    let mut stable = 0u32;
+    let mut next_poll = tokio::time::Instant::now() + POLL;
+    let mut events = true;
+    loop {
+        if events {
+            let opened = *segment_rx.borrow_and_update();
+            let state = state_rx
+                .borrow_and_update()
+                .clone();
+            if segment_complete(opened, idx, &state) {
+                break;
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if now >= next_poll {
+            next_poll = now + POLL;
+            match tokio::fs::metadata(path).await {
+                Ok(meta) if meta.len() > 0 => {
+                    if Some(meta.len()) == last_size {
+                        stable += 1;
+                        if stable >= 2 {
+                            return true;
+                        }
+                    } else {
+                        stable = 0;
+                    }
+                    last_size = Some(meta.len());
+                }
+                _ => {
+                    last_size = None;
+                    stable = 0;
+                }
+            }
+            continue;
+        }
+        let wake = next_poll.min(deadline);
+        tokio::select! {
+            r = segment_rx.changed(), if events => events &= r.is_ok(),
+            r = state_rx.changed(), if events => events &= r.is_ok(),
+            _ = tokio::time::sleep_until(wake) => {}
+        }
+    }
+    matches!(tokio::fs::metadata(path).await, Ok(m) if m.len() > 0)
+}
+
+/// How long to hold a segment request while ffmpeg finishes writing it.
+///
+/// ffmpeg writes a segment in well under a second, so a few seconds covers
+/// the create-before-write race. A live source has no past: once that window
+/// has passed the segment will not appear, and holding the request longer only
+/// makes the player's own request time out and give up for good on a stream it
+/// would otherwise have reloaded and resumed. VOD keeps the long wait, where a
+/// stalled encoder is worth waiting out.
+fn segment_wait(is_live: bool) -> std::time::Duration {
+    const LIVE_SECS: u64 = 3;
+    const VOD_SECS: u64 = 60;
+    std::time::Duration::from_secs(if is_live { LIVE_SECS } else { VOD_SECS })
+}
+
+/// How long a request for `init.mp4` waits for ffmpeg to write it: as long as
+/// a media segment, but never less than the 10 s it always had, which a live
+/// re-request after an ffmpeg restart still needs.
+fn init_wait(is_live: bool) -> std::time::Duration {
+    segment_wait(is_live).max(std::time::Duration::from_secs(10))
+}
+
 async fn hls_segment_inner(
     state: AppState,
     segment_id: String,
@@ -1648,11 +1843,15 @@ async fn hls_segment_inner(
         // is not enough: ffmpeg creates init.mp4 before buffering its content
         // out, so serving it in that window yields an empty init segment that
         // breaks the browser's decoder. Wait until the file is non-empty and
-        // stable.
-        if session.is_some() {
-            if !wait_for_file_ready(&init_path, std::time::Duration::from_secs(10))
+        // stable, as long as for a media segment: a torrent can take longer
+        // than 10 s to deliver its first bytes, and a 404 here makes the web
+        // client give up and start the whole playback over.
+        if let Some(s) = &session {
+            let is_live = s
+                .read()
                 .await
-            {
+                .is_live;
+            if !wait_for_file_ready(&init_path, init_wait(is_live)).await {
                 None::<()>.context_not_found("fMP4 init segment not ready")?;
             }
         } else if !init_path.exists() {
@@ -1716,6 +1915,12 @@ async fn hls_segment_inner(
     // FFmpeg needs to be restarted at a different position (like Jellyfin does).
     if !segment_path.exists() {
         if let (Some(session), Some(requested_idx)) = (&session, requested_idx) {
+            // Serialise the start/restart decision with session creation and
+            // with other segment requests: a session that has not started yet
+            // would otherwise get one ffmpeg per concurrent request.
+            let _start_guard = TRANSCODE_CREATE_LOCKS
+                .lock(play_session_id.clone())
+                .await;
             let s = session
                 .read()
                 .await;
@@ -1735,226 +1940,266 @@ async fn hls_segment_inner(
                     .context_not_found("segment is no longer available"));
             }
 
-            let needs_restart = match current_idx {
-                None => {
-                    // No segments on disk yet. If FFmpeg is still running
-                    // (Starting/Running), just fall through to the wait loop —
-                    // killing it here causes an infinite restart cycle.
-                    matches!(
-                        s.state,
-                        TranscodeState::Error(_) | TranscodeState::Complete
-                    )
-                }
-                Some(cur) if !s.is_live && requested_idx < cur => true, // seeking backward
-                Some(cur)
-                    if !s.is_live
-                        && requested_idx.saturating_sub(cur)
-                            > segment_gap_threshold =>
-                {
-                    true
-                } // too far ahead
-                _ => false, // within range — just wait for FFmpeg
-            };
+            let run_start_idx = s.start_time_secs / segment_length.max(1);
+            let needs_restart = transcode_needs_restart(
+                s.is_live,
+                &s.state,
+                current_idx,
+                run_start_idx,
+                requested_idx,
+                segment_length,
+            );
 
             if needs_restart {
-                // Guard against concurrent restart: only proceed if FFmpeg
-                // is actually running (kill_tx is Some). If another request
-                // already killed it and started a new one, just wait.
-                let has_running_ffmpeg = s
-                    .kill_tx
-                    .is_some();
-                if !has_running_ffmpeg {
-                    drop(s);
-                    // Another request already restarted — fall through to wait loop.
-                } else {
-                    debug!(
-                        requested_idx,
-                        ?current_idx,
-                        segment_gap_threshold,
-                        "Segment-driven transcode restart"
-                    );
+                debug!(
+                    requested_idx,
+                    ?current_idx,
+                    segment_gap_threshold,
+                    "Segment-driven transcode restart"
+                );
 
-                    // Gather params we need before dropping the read lock.
-                    let input_url = s
-                        .input_url
-                        .clone();
-                    let video_codec = s
-                        .video_codec
-                        .clone();
-                    let audio_codec = s
-                        .audio_codec
-                        .clone();
-                    let audio_stream_index = s.audio_stream_index;
-                    let audio_channels = s.audio_channels;
-                    let subtitle_stream_index = s.subtitle_stream_index;
-                    let burn_subtitle = s.burn_subtitle;
-                    drop(s);
+                // Gather params we need before dropping the read lock.
+                let input_url = s
+                    .input_url
+                    .clone();
+                let input_is_hls = s.input_is_hls;
+                let video_codec = s
+                    .video_codec
+                    .clone();
+                let audio_codec = s
+                    .audio_codec
+                    .clone();
+                let audio_track = s.audio_track;
+                let audio_channels = s.audio_channels;
+                let subtitle_track = s.subtitle_track;
+                let burn_subtitle = s.burn_subtitle;
+                let video_bitrate = s.video_bitrate;
+                // The VOD playlist's segment URLs carry no size: keep the
+                // session's, unless this request names one itself.
+                let (max_width, max_height) = (s.max_width, s.max_height);
+                drop(s);
 
-                    // Kill running FFmpeg and clean up stale segments (params
-                    // like bitrate/codec may change, so old segments are invalid).
-                    {
-                        let (kill_tx, wait_done) = {
-                            let mut s = session
-                                .write()
-                                .await;
-                            (
-                                s.kill_tx
-                                    .take(),
-                                s.wait_done
-                                    .clone(),
-                            )
-                        };
-                        if let Some(kill_tx) = kill_tx {
-                            let notification = wait_done.notified();
-                            let _ = kill_tx.send(());
-                            notification.await;
-                        }
-                    }
-                    let _ = tokio::fs::remove_dir_all(&output_dir).await;
-                    let _ = tokio::fs::create_dir_all(&output_dir).await;
-
-                    // Calculate the seek position from the runtimeTicks query param
-                    // (cumulative ticks to start of this segment) provided by our
-                    // server-generated VOD playlist. Fall back to segment_index * segment_length.
-                    let start_time_ticks = q
-                        .runtime_ticks
-                        .unwrap_or_else(|| {
-                            (requested_idx as i64 * segment_length as i64)
-                                .to_ticks(TickUnit::Seconds)
-                                .unwrap_or(0)
-                        });
-
-                    let encoding_opts = crate::db::Settings::get_encoding_config(
-                        &state
-                            .ctx
-                            .db,
-                    )
-                    .await
-                    .unwrap_or_default();
-                    let params = crate::playback::engine::TranscodeParams {
-                        input_url,
-                        output_dir: output_dir.clone(),
-                        video_codec,
-                        audio_codec,
-                        segment_length,
-                        start_time_ticks: Some(start_time_ticks),
-                        max_width: q
-                            .max_width
-                            .map(|v| v as u32),
-                        max_height: q
-                            .max_height
-                            .map(|v| v as u32),
-                        video_bitrate: q
-                            .video_bit_rate
-                            .map(|v| v as u32),
-                        audio_bitrate: q
-                            .audio_bit_rate
-                            .map(|v| v as u32),
-                        audio_channels,
-                        audio_stream_index,
-                        subtitle_stream_index,
-                        burn_subtitle,
-                        subtitle_width: None,
-                        subtitle_height: None,
-                        encoding_preset: encoding_opts.encoding_preset,
-                        source_video_codec: session
-                            .read()
-                            .await
-                            .source_video_codec
-                            .clone(),
-                        source_audio_codec: session
-                            .read()
-                            .await
-                            .source_audio_codec
-                            .clone(),
-                        hevc_copy_tag: session
-                            .read()
-                            .await
-                            .hevc_copy_tag
-                            .clone(),
-                        hevc_in_ts: session
-                            .read()
-                            .await
-                            .hevc_in_ts,
-                        source_frame_rate: session
-                            .read()
-                            .await
-                            .source_frame_rate,
-                        accelerator: hw_accel::from_encoding_opts(&encoding_opts),
-                        source_video_range_type: session
-                            .read()
-                            .await
-                            .source_video_range_type,
-                        enable_tonemapping: encoding_opts
-                            .enable_tonemapping
-                            .unwrap_or(false),
-                        enable_vpp_tonemapping: encoding_opts
-                            .enable_vpp_tonemapping
-                            .unwrap_or(false),
-                        tonemapping_algorithm: encoding_opts
-                            .tonemapping_algorithm
-                            .unwrap_or_else(|| "hable".to_string()),
-                        tonemapping_desat: encoding_opts
-                            .tonemapping_desat
-                            .unwrap_or(0.0),
-                        tonemapping_peak: encoding_opts
-                            .tonemapping_peak
-                            .unwrap_or(0.0),
-                        allow_hevc_encoding: encoding_opts
-                            .allow_hevc_encoding
-                            .unwrap_or(false),
-                        allow_av1_encoding: encoding_opts
-                            .allow_av1_encoding
-                            .unwrap_or(false),
-                        h264_crf: encoding_opts
-                            .h264_crf
-                            .unwrap_or(23),
-                        is_live: false,
-                        normalize_audio_loudness: encoding_opts
-                            .normalize_audio_loudness
-                            .unwrap_or(false),
-                    };
-
-                    // Reinitialise the session's state for the new transcode run.
-                    {
+                // Kill running FFmpeg and clean up stale segments (params
+                // like bitrate/codec may change, so old segments are invalid).
+                {
+                    let (kill_tx, wait_done) = {
                         let mut s = session
                             .write()
                             .await;
-                        s.state = TranscodeState::Starting;
-                        let _ = s
-                            .state_tx
-                            .send(TranscodeState::Starting);
-                        s.start_time_secs = (start_time_ticks / 10_000_000) as u32;
-                        s.playback_offset_secs
-                            .store(
-                                s.start_time_secs,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
-                    }
-
-                    let session_clone = session.clone();
-                    tokio::spawn(async move {
-                        if let Err(e) = crate::playback::engine::start_transcode(
-                            session_clone,
-                            params,
+                        (
+                            s.kill_tx
+                                .take(),
+                            s.wait_done
+                                .clone(),
                         )
-                        .await
-                        {
-                            error!("Transcode restart failed: {:#}", e);
-                        }
+                    };
+                    if let Some(kill_tx) = kill_tx {
+                        let notification = wait_done.notified();
+                        let _ = kill_tx.send(());
+                        notification.await;
+                    }
+                }
+                let _ = tokio::fs::remove_dir_all(&output_dir).await;
+                let _ = tokio::fs::create_dir_all(&output_dir).await;
+
+                // Calculate the seek position from the runtimeTicks query param
+                // (cumulative ticks to start of this segment) provided by our
+                // server-generated VOD playlist. Fall back to segment_index * segment_length.
+                let start_time_ticks = q
+                    .runtime_ticks
+                    .unwrap_or_else(|| {
+                        (requested_idx as i64 * segment_length as i64)
+                            .to_ticks(TickUnit::Seconds)
+                            .unwrap_or(0)
                     });
-                } // else: has_running_ffmpeg
+
+                let encoding_opts = crate::db::Settings::get_encoding_config(
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await
+                .unwrap_or_default();
+                let params = crate::playback::engine::TranscodeParams {
+                    input_url,
+                    input_is_hls,
+                    output_dir: output_dir.clone(),
+                    video_codec,
+                    audio_codec,
+                    segment_length,
+                    start_time_ticks: Some(start_time_ticks),
+                    max_width: q
+                        .max_width
+                        .map(|v| v as u32)
+                        .or(max_width),
+                    max_height: q
+                        .max_height
+                        .map(|v| v as u32)
+                        .or(max_height),
+                    video_bitrate,
+                    audio_bitrate: q
+                        .audio_bit_rate
+                        .map(|v| v as u32),
+                    audio_channels,
+                    audio_track,
+                    subtitle_track,
+                    burn_subtitle,
+                    subtitle_width: None,
+                    subtitle_height: None,
+                    encoding_preset: encoding_opts.encoding_preset,
+                    source_video_codec: session
+                        .read()
+                        .await
+                        .source_video_codec
+                        .clone(),
+                    source_audio_codec: session
+                        .read()
+                        .await
+                        .source_audio_codec
+                        .clone(),
+                    hevc_copy_tag: session
+                        .read()
+                        .await
+                        .hevc_copy_tag
+                        .clone(),
+                    segment_container: session
+                        .read()
+                        .await
+                        .segment_container,
+                    source_frame_rate: session
+                        .read()
+                        .await
+                        .source_frame_rate,
+                    accelerator: {
+                        let s = session
+                            .read()
+                            .await;
+                        hw_accel::for_source(
+                            &encoding_opts,
+                            s.source_video_codec
+                                .as_deref(),
+                            s.source_video_bit_depth,
+                        )
+                    },
+                    source_video_range_type: session
+                        .read()
+                        .await
+                        .source_video_range_type,
+                    enable_tonemapping: encoding_opts
+                        .enable_tonemapping
+                        .unwrap_or(false),
+                    enable_vpp_tonemapping: encoding_opts
+                        .enable_vpp_tonemapping
+                        .unwrap_or(false),
+                    tonemapping_algorithm: encoding_opts
+                        .tonemapping_algorithm
+                        .unwrap_or_else(|| "hable".to_string()),
+                    tonemapping_desat: encoding_opts
+                        .tonemapping_desat
+                        .unwrap_or(0.0),
+                    tonemapping_peak: encoding_opts
+                        .tonemapping_peak
+                        .unwrap_or(0.0),
+                    allow_hevc_encoding: encoding_opts
+                        .allow_hevc_encoding
+                        .unwrap_or(false),
+                    allow_av1_encoding: encoding_opts
+                        .allow_av1_encoding
+                        .unwrap_or(false),
+                    h264_crf: encoding_opts
+                        .h264_crf
+                        .unwrap_or(23),
+                    is_live: false,
+                    normalize_audio_loudness: encoding_opts
+                        .normalize_audio_loudness
+                        .unwrap_or(false),
+                };
+
+                // Reinitialise the session's state for the new transcode run.
+                {
+                    let mut s = session
+                        .write()
+                        .await;
+                    s.state = TranscodeState::Starting;
+                    let _ = s
+                        .state_tx
+                        .send(TranscodeState::Starting);
+                    s.start_time_secs = (start_time_ticks / 10_000_000) as u32;
+                    s.playback_offset_secs
+                        .store(s.start_time_secs, std::sync::atomic::Ordering::Relaxed);
+                }
+
+                let start_secs = (start_time_ticks / 10_000_000) as u32;
+                let resolution = match (params.max_width, params.max_height) {
+                    (Some(w), Some(h)) => format!("{w}x{h}"),
+                    (Some(w), None) => format!("{w}w"),
+                    (None, Some(h)) => format!("{h}h"),
+                    _ => "native".to_string(),
+                };
+                info!(
+                    play_session_id = %play_session_id,
+                    requested_idx,
+                    start_secs,
+                    resolution,
+                    video_bitrate = ?params.video_bitrate,
+                    "▶ Playback started (transcode)"
+                );
+                // Start it here rather than in a detached task: the state
+                // it sets (Running) is what tells a concurrent segment
+                // request that ffmpeg is already on its way.
+                if let Err(e) =
+                    crate::playback::engine::start_transcode(session.clone(), params)
+                        .await
+                {
+                    error!("Transcode restart failed: {:#}", e);
+                }
             } // needs_restart
         }
     }
 
-    // Wait up to 60s for ffmpeg to produce the segment (also waiting until it
-    // is non-empty — same create-before-write race as the init segment).
+    // Wait for ffmpeg to produce the segment (also waiting until it is
+    // non-empty — same create-before-write race as the init segment).
     // If there's no live session (e.g. after server restart), only serve from disk.
-    if session.is_some()
-        && !wait_for_file_ready(&segment_path, std::time::Duration::from_secs(60)).await
-    {
-        // fall through to the not-found error below
+    //
+    // A live segment that is not on disk yet gets a short wait only: holding it
+    // for a minute makes the player's own request time out and it never asks
+    // again, so the stream stops for good.
+    let is_live = match &session {
+        Some(s) => {
+            s.read()
+                .await
+                .is_live
+        }
+        None => false,
+    };
+    if let Some(session) = &session {
+        match requested_idx {
+            Some(idx) => {
+                let (mut segment_rx, mut state_rx) = {
+                    let s = session
+                        .read()
+                        .await;
+                    (
+                        s.segment_tx
+                            .subscribe(),
+                        s.state_tx
+                            .subscribe(),
+                    )
+                };
+                wait_for_segment(
+                    &segment_path,
+                    idx,
+                    &mut segment_rx,
+                    &mut state_rx,
+                    segment_wait(is_live),
+                )
+                .await;
+            }
+            None => {
+                wait_for_file_ready(&segment_path, segment_wait(is_live)).await;
+            }
+        }
+        // a segment still missing falls through to the not-found error below
     }
 
     if !segment_path.exists() {
@@ -1996,6 +2241,260 @@ mod tests {
     use crate::playback::codec::CodecTarget;
     use remux_sdks::remux::VideoContainer;
 
+    /// A request without `SegmentLength` gets Jellyfin's default: 3 s for a
+    /// transcode, 6 s for a copy.
+    #[test]
+    fn segment_length_defaults_follow_jellyfin() {
+        assert_eq!(super::default_segment_length(&CodecTarget::Copy), 6);
+        assert_eq!(
+            super::default_segment_length(&CodecTarget::Transcode("h264".into())),
+            3
+        );
+    }
+
+    /// ffmpeg reports a segment done once it has moved past it or stopped.
+    #[test]
+    fn a_segment_is_complete_once_ffmpeg_moved_on_or_stopped() {
+        use crate::playback::session::TranscodeState::*;
+        assert!(!super::segment_complete(None, 3, &Running));
+        assert!(!super::segment_complete(Some(3), 3, &Running));
+        assert!(!super::segment_complete(Some(3), 3, &Starting));
+        assert!(super::segment_complete(Some(4), 3, &Running));
+        assert!(super::segment_complete(Some(1195), 3, &Running));
+        assert!(super::segment_complete(Some(3), 3, &Complete));
+        assert!(super::segment_complete(None, 3, &Error("x".into())));
+    }
+
+    #[tokio::test]
+    async fn segment_wait_serves_on_ffmpegs_report_or_a_settled_size() {
+        use crate::playback::session::TranscodeState;
+        let dir = tempfile::tempdir().unwrap();
+        let seg = dir
+            .path()
+            .join("segment_00003.ts");
+        std::fs::write(&seg, b"partial").unwrap();
+        let (segment_tx, mut segment_rx) = tokio::sync::watch::channel(Some(3));
+        let (_state_tx, mut state_rx) =
+            tokio::sync::watch::channel(TranscodeState::Running);
+
+        // Not reported done: served once its size held for two polls.
+        let t = std::time::Instant::now();
+        assert!(
+            super::wait_for_segment(
+                &seg,
+                3,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+        let waited = t.elapsed();
+        assert!(
+            waited >= std::time::Duration::from_millis(500),
+            "{waited:?}"
+        );
+        assert!(waited < std::time::Duration::from_millis(900), "{waited:?}");
+
+        // Still growing: held until it stops.
+        let grow = seg.clone();
+        let writer = tokio::spawn(async move {
+            for _ in 0..6 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&grow)
+                    .unwrap();
+                std::io::Write::write_all(&mut f, b"more").unwrap();
+            }
+        });
+        let t = std::time::Instant::now();
+        assert!(
+            super::wait_for_segment(
+                &seg,
+                3,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+        assert!(t.elapsed() >= std::time::Duration::from_millis(600));
+        writer
+            .await
+            .unwrap();
+
+        // ffmpeg opens segment 4: served on that report, not after a delay.
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            segment_tx.send_replace(Some(4));
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+        let t = std::time::Instant::now();
+        assert!(
+            super::wait_for_segment(
+                &seg,
+                3,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+        let waited = t.elapsed();
+        assert!(waited >= std::time::Duration::from_millis(100));
+        assert!(waited < std::time::Duration::from_millis(150), "{waited:?}");
+    }
+
+    #[tokio::test]
+    async fn segment_wait_wakes_when_the_run_ends() {
+        use crate::playback::session::TranscodeState;
+        let dir = tempfile::tempdir().unwrap();
+        let seg = dir
+            .path()
+            .join("segment_00009.ts");
+        std::fs::write(&seg, b"last").unwrap();
+        let (_segment_tx, mut segment_rx) = tokio::sync::watch::channel(Some(9));
+        let (state_tx, mut state_rx) =
+            tokio::sync::watch::channel(TranscodeState::Running);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let _ = state_tx.send(TranscodeState::Complete);
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+        let t = std::time::Instant::now();
+        assert!(
+            super::wait_for_segment(
+                &seg,
+                9,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+        assert!(t.elapsed() < std::time::Duration::from_millis(150));
+    }
+
+    /// A run that ended without writing the segment is not found, at once.
+    #[tokio::test]
+    async fn segment_wait_does_not_serve_a_missing_file() {
+        use crate::playback::session::TranscodeState;
+        let dir = tempfile::tempdir().unwrap();
+        let (_segment_tx, mut segment_rx) = tokio::sync::watch::channel(None);
+        let (_state_tx, mut state_rx) =
+            tokio::sync::watch::channel(TranscodeState::Error("x".into()));
+        assert!(
+            !super::wait_for_segment(
+                &dir.path()
+                    .join("segment_00001.ts"),
+                1,
+                &mut segment_rx,
+                &mut state_rx,
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+    }
+
+    /// A recorded title starts ffmpeg on its first segment request, and moves
+    /// it only when the client jumps outside what the current run has buffered.
+    #[test]
+    fn a_recorded_transcode_starts_on_the_first_segment_and_follows_seeks() {
+        use super::TranscodeState::{Complete, Error, Running, Starting};
+        // Nothing has started, or the last run ended: start at this segment.
+        assert!(super::transcode_needs_restart(
+            false, &Starting, None, 0, 0, 6
+        ));
+        assert!(super::transcode_needs_restart(
+            false, &Complete, None, 0, 0, 6
+        ));
+        assert!(super::transcode_needs_restart(
+            false,
+            &Error("x".into()),
+            None,
+            0,
+            0,
+            6
+        ));
+        // Already running and buffering its first segment: wait for it.
+        // A run the fMP4 playlist started at the resume position (segment
+        // 541) is buffering: its own segments wait, segment 0 (Safari asks
+        // for it before seeking) or one far ahead restarts at once.
+        assert!(!super::transcode_needs_restart(
+            false, &Running, None, 541, 541, 6
+        ));
+        assert!(!super::transcode_needs_restart(
+            false, &Running, None, 541, 543, 6
+        ));
+        assert!(super::transcode_needs_restart(
+            false, &Running, None, 541, 0, 6
+        ));
+        assert!(super::transcode_needs_restart(
+            false, &Running, None, 541, 560, 6
+        ));
+        assert!(!super::transcode_needs_restart(
+            false, &Running, None, 0, 0, 6
+        ));
+        // Inside the retained window (24 s at 6 s segments): wait.
+        assert!(!super::transcode_needs_restart(
+            false,
+            &Running,
+            Some(10),
+            0,
+            14,
+            6
+        ));
+        // Behind the current position, or more than 24 s ahead: restart there.
+        assert!(super::transcode_needs_restart(
+            false,
+            &Running,
+            Some(10),
+            0,
+            9,
+            6
+        ));
+        assert!(super::transcode_needs_restart(
+            false,
+            &Running,
+            Some(10),
+            0,
+            15,
+            6
+        ));
+        // A live segment request never restarts ffmpeg: its playlist follows
+        // what ffmpeg writes, and restarting wipes the retained window.
+        assert!(!super::transcode_needs_restart(
+            true,
+            &Running,
+            Some(10),
+            0,
+            9,
+            6
+        ));
+        assert!(!super::transcode_needs_restart(
+            true,
+            &Running,
+            Some(10),
+            0,
+            15,
+            6
+        ));
+    }
+
+    /// A `copy` request means copy: burning a subtitle in needs a video
+    /// re-encode, so an AirPlay/HTML5 client that asked for the original
+    /// streams would be handed a full transcode its receiver cannot play.
+    #[test]
+    fn a_copy_request_is_never_reencoded_to_burn_a_subtitle_in() {
+        assert!(!super::burn_subtitle_requested("copy", true));
+        assert!(!super::burn_subtitle_requested("Copy", true));
+        assert!(!super::burn_subtitle_requested("copy", false));
+        // A client that asked for an encode still gets its subtitle burned in.
+        assert!(super::burn_subtitle_requested("h264", true));
+        assert!(!super::burn_subtitle_requested("h264", false));
+    }
+
     #[test]
     fn only_a_different_burned_in_subtitle_restarts_the_transcode() {
         // The same playlist URL again.
@@ -2020,13 +2519,13 @@ mod tests {
     }
 
     #[test]
-    fn only_a_changed_start_on_a_recorded_stream_is_a_seek() {
-        // Safari refreshes live.m3u8 with the query it started with.
-        assert!(!super::is_seek(3, true, 0));
-        assert!(!super::is_seek(835, true, 835));
-        // The same URL again on a stream with a runtime is no seek either.
-        assert!(!super::is_seek(600, false, 600));
-        assert!(super::is_seek(900, false, 600));
+    fn a_missing_live_segment_is_not_held_for_a_minute() {
+        // A player's segment request times out in seconds; a live segment
+        // that is not there will not appear, so holding it longer loses the
+        // reply the player needed to reload and resume.
+        assert_eq!(super::segment_wait(true).as_secs(), 3);
+        // A stalled VOD encoder is still worth waiting out.
+        assert_eq!(super::segment_wait(false).as_secs(), 60);
     }
 
     #[test]
@@ -2258,6 +2757,51 @@ mod tests {
             .await;
     }
 
+    /// The transcoding URL's size limit is kept on the session: the VOD
+    /// playlist's segment URLs carry only the play session id, and the
+    /// transcode starts on the first segment request (and again on a seek),
+    /// so a 1080p TV was sent the 4K source's size.
+    #[tokio::test]
+    async fn hls_session_keeps_the_transcode_size_limit() {
+        use http::header::HeaderValue;
+
+        use crate::integration_test::{
+            auth_header_with_token, authenticated_server, seed_probe_fallback,
+        };
+
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let fixture = seed_probe_fallback(ctx, &token, "hls-size", "hevc").await;
+        let owner = &fixture.owner;
+
+        server
+            .get(&format!(
+                "/videos/{}/master.m3u8?PlaySessionId=hls-size&VideoCodec=h264&MaxWidth=1920&MaxHeight=1080",
+                owner.id
+            ))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .await
+            .assert_status_ok();
+
+        let session = ctx
+            .sessions
+            .get_transcode("hls-size")
+            .expect("HLS session");
+        let stored = {
+            let session = session
+                .read()
+                .await;
+            (session.max_width, session.max_height)
+        };
+        assert_eq!(stored, (Some(1920), Some(1080)));
+        ctx.sessions
+            .stop_transcode("hls-size")
+            .await;
+    }
+
     /// An episode whose metadata runtime ran past its file listed segments
     /// ffmpeg never wrote, and playback stalled short of the end. A probe far
     /// off the runtime (RemuxDB's record of another file) must not cut it short.
@@ -2407,23 +2951,24 @@ mod tests {
             .unwrap()
             };
         // webOS/Tizen default: TS lists hevc, no fMP4 profile.
-        assert!(super::client_wants_hevc_in_ts(&profile(&[(
-            "ts",
-            "h264,hevc"
-        )])));
+        assert!(crate::playback::session::client_wants_hevc_in_ts(&profile(
+            &[("ts", "h264,hevc")]
+        )));
         // The user ticked "Prefer fMP4-HLS": both are declared.
-        assert!(!super::client_wants_hevc_in_ts(&profile(&[
-            ("mp4", "av1,hevc,h264"),
-            ("ts", "h264,hevc"),
-        ])));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(
+            &profile(&[("mp4", "av1,hevc,h264"), ("ts", "h264,hevc"),])
+        ));
         // Safari/Chrome: fMP4 with hevc, TS without it.
-        assert!(!super::client_wants_hevc_in_ts(&profile(&[
-            ("mp4", "av1,hevc,h264"),
-            ("ts", "h264"),
-        ])));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(
+            &profile(&[("mp4", "av1,hevc,h264"), ("ts", "h264"),])
+        ));
         // TS without hevc, or no HLS profile at all, keeps the fMP4 default.
-        assert!(!super::client_wants_hevc_in_ts(&profile(&[("ts", "h264")])));
-        assert!(!super::client_wants_hevc_in_ts(&Default::default()));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(
+            &profile(&[("ts", "h264")])
+        ));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(
+            &Default::default()
+        ));
     }
 
     #[test]
@@ -2436,7 +2981,7 @@ mod tests {
                 }]
             }))
             .unwrap();
-        assert!(!super::client_wants_hevc_in_ts(&profile));
+        assert!(!crate::playback::session::client_wants_hevc_in_ts(&profile));
     }
 
     #[test]
@@ -2641,6 +3186,26 @@ mod tests {
             Some(2)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fmp4_starts_with_the_playlist_and_ts_with_the_first_segment() {
+        // A recorded TS session waits for its first segment request, which is
+        // where it starts; live and fMP4 start with the playlist request.
+        assert!(!super::starts_on_playlist(false, false));
+        assert!(super::starts_on_playlist(false, true));
+        assert!(super::starts_on_playlist(true, false));
+        assert!(super::starts_on_playlist(true, true));
+    }
+
+    #[test]
+    fn init_segment_waits_as_long_as_a_media_segment_and_at_least_10_s() {
+        use std::time::Duration;
+        // VOD: a torrent can take longer than 10 s to deliver its first
+        // bytes, and a 404 for init.mp4 makes the web client start over.
+        assert_eq!(super::init_wait(false), super::segment_wait(false));
+        assert!(super::init_wait(false) > Duration::from_secs(10));
+        assert_eq!(super::init_wait(true), Duration::from_secs(10));
     }
 
     #[test]

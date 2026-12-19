@@ -87,7 +87,11 @@ fn source_to_dto(s: &db::Media) -> StreamMetadataDto {
 /// Source-level metadata (binge group, name, description) for an item.
 /// Returns stream metadata from `/gelato/streams/{id}` so the
 /// client can match versions across episodes without re-issuing playback info.
-async fn streams_metadata(state: &AppState, id: Uuid) -> AnyResult<StreamsResponse> {
+async fn streams_metadata(
+    state: &AppState,
+    id: Uuid,
+    user_id: Uuid,
+) -> AnyResult<StreamsResponse> {
     let Some(media) = db::Media::get_by_id(
         &state
             .ctx
@@ -120,6 +124,18 @@ async fn streams_metadata(state: &AppState, id: Uuid) -> AnyResult<StreamsRespon
         return Ok(StreamsResponse { streams: vec![] });
     }
 
+    parent.stream_scope = Some(
+        state
+            .ctx
+            .addons
+            .stream_scope(
+                &state
+                    .ctx
+                    .db,
+                Some(user_id),
+            )
+            .await,
+    );
     let mut sources = parent
         .streams(
             &state
@@ -158,9 +174,13 @@ async fn streams_metadata(state: &AppState, id: Uuid) -> AnyResult<StreamsRespon
     let show_ungrouped = config
         .stream_groups_show_ungrouped
         .unwrap_or(true);
+    let list_grouped = config
+        .stream_groups_list_grouped
+        .unwrap_or(false);
 
     let mut result: Vec<StreamMetadataDto> = vec![];
     let mut matched_ids: HashSet<Uuid> = HashSet::new();
+    let mut hidden_ids: HashSet<Uuid> = HashSet::new();
 
     for group in &enabled_groups {
         let matching: Vec<&db::Media> = sources
@@ -185,6 +205,9 @@ async fn streams_metadata(state: &AppState, id: Uuid) -> AnyResult<StreamsRespon
 
         for s in &matching {
             matched_ids.insert(s.id);
+            if group.hidden {
+                hidden_ids.insert(s.id);
+            }
         }
 
         let best = matching[0];
@@ -257,9 +280,15 @@ async fn streams_metadata(state: &AppState, id: Uuid) -> AnyResult<StreamsRespon
         });
     }
 
-    if show_ungrouped {
+    // As `StreamGroup::lay_out` lists them below the groups.
+    if show_ungrouped || list_grouped {
         for s in &sources {
-            if !matched_ids.contains(&s.id) {
+            let stays = if matched_ids.contains(&s.id) {
+                list_grouped && !hidden_ids.contains(&s.id)
+            } else {
+                show_ungrouped
+            };
+            if stays {
                 result.push(source_to_dto(s));
             }
         }
@@ -300,12 +329,18 @@ pub async fn remux_metrics_status(
 #[get("/remux/streams/{id}")]
 pub async fn remux_streams(
     State(state): State<AppState>,
-    _session: auth::AuthSession,
+    session: auth::AuthSession,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse> {
-    let payload = streams_metadata(&state, id)
-        .await
-        .unwrap_or(StreamsResponse { streams: vec![] });
+    let payload = streams_metadata(
+        &state,
+        id,
+        session
+            .user
+            .id,
+    )
+    .await
+    .unwrap_or(StreamsResponse { streams: vec![] });
     Ok(Json(payload))
 }
 

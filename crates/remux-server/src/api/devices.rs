@@ -74,6 +74,7 @@ pub async fn delete_device(
                     Some(id),
                     Some(&dev.name),
                     None,
+                    None,
                 )
                 .await?;
             }
@@ -121,6 +122,7 @@ pub async fn delete_device(
                         u.username
                             .as_str()
                     }),
+                None,
                 None,
                 None,
                 None,
@@ -608,7 +610,7 @@ mod tests {
                 .json(&json!({ "four_k": "Supported" }))
                 .expect_failure()
                 .await
-                .assert_status(StatusCode::UNAUTHORIZED);
+                .assert_status(StatusCode::FORBIDDEN);
         }
 
         let body: serde_json::Value = server

@@ -97,7 +97,8 @@ impl PlaybackContext {
 }
 
 /// Every client progress report, kept separate from PlaybackProgress because
-/// that signal intentionally represents pause transitions for integrations.
+/// that signal intentionally represents pause and resume transitions for
+/// integrations.
 #[derive(Debug, Clone)]
 pub struct PlaybackPosition {
     pub context: PlaybackContext,
@@ -125,6 +126,14 @@ pub struct MarkFavoriteInfo {
 
 #[derive(Debug, Clone, Default)]
 pub struct UnmarkFavoriteInfo {
+    pub user_id: Uuid,
+    pub media_id: Uuid,
+}
+
+/// A user-data save no other event covers, such as a resume position or
+/// play count set through `POST /UserItems/{id}/UserData`.
+#[derive(Debug, Clone, Default)]
+pub struct UserDataSavedInfo {
     pub user_id: Uuid,
     pub media_id: Uuid,
 }
@@ -172,9 +181,22 @@ pub struct RemoteCommandInfo {
     pub data: serde_json::Value,
 }
 
+/// A task finished running. Not sent for a task that was stopped.
+#[derive(Debug, Clone)]
+pub struct TaskCompletedInfo {
+    pub task_key: String,
+    pub task_name: String,
+    pub category: String,
+    pub status: crate::db::TaskResultStatus,
+    pub start_at: chrono::NaiveDateTime,
+    pub end_at: chrono::NaiveDateTime,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     PlaybackStarted(PlaybackContext),
+    /// A pause, or a resume of a paused playback, told apart by `is_paused`.
     PlaybackProgress(PlaybackContext),
     PlaybackPosition(PlaybackPosition),
     PlaybackStopped(PlaybackContext),
@@ -183,6 +205,7 @@ pub enum Event {
     MarkFavorite(MarkFavoriteInfo),
     UnmarkFavorite(UnmarkFavoriteInfo),
     UserFlagChanged(UserFlagChangedInfo),
+    UserDataSaved(UserDataSavedInfo),
     Rating(RatingInfo),
     UserUpdated(UserUpdatedInfo),
     UserDeleted(UserDeletedInfo),
@@ -191,6 +214,7 @@ pub enum Event {
     RemotePlay(RemotePlayInfo),
     RemotePlaystate(RemotePlaystateInfo),
     RemoteCommand(RemoteCommandInfo),
+    TaskCompleted(TaskCompletedInfo),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +228,7 @@ pub enum EventType {
     MarkFavorite,
     UnmarkFavorite,
     UserFlagChanged,
+    UserDataSaved,
     Rating,
     UserUpdated,
     UserDeleted,
@@ -212,6 +237,7 @@ pub enum EventType {
     RemotePlay,
     RemotePlaystate,
     RemoteCommand,
+    TaskCompleted,
 }
 
 impl Event {
@@ -226,6 +252,7 @@ impl Event {
             Event::MarkFavorite(_) => EventType::MarkFavorite,
             Event::UnmarkFavorite(_) => EventType::UnmarkFavorite,
             Event::UserFlagChanged(_) => EventType::UserFlagChanged,
+            Event::UserDataSaved(_) => EventType::UserDataSaved,
             Event::Rating(_) => EventType::Rating,
             Event::UserUpdated(_) => EventType::UserUpdated,
             Event::UserDeleted(_) => EventType::UserDeleted,
@@ -234,6 +261,7 @@ impl Event {
             Event::RemotePlay(_) => EventType::RemotePlay,
             Event::RemotePlaystate(_) => EventType::RemotePlaystate,
             Event::RemoteCommand(_) => EventType::RemoteCommand,
+            Event::TaskCompleted(_) => EventType::TaskCompleted,
         }
     }
 }
@@ -326,7 +354,7 @@ impl Signals {
     }
 }
 
-fn backoff_seconds(attempt: u32) -> u64 {
+pub(crate) fn backoff_seconds(attempt: u32) -> u64 {
     (30 * 2u64.pow(
         attempt
             .saturating_sub(1)

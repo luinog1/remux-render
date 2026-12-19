@@ -3,6 +3,7 @@ pub mod api_keys;
 pub mod branding;
 pub mod collections;
 pub mod dashboard;
+pub mod database_backup;
 pub mod devices;
 pub mod iptv;
 pub mod logs;
@@ -30,6 +31,9 @@ fn stream_sorting_description(mode: SortMediaSourcesMode) -> &'static str {
         SortMediaSourcesMode::Quality => {
             "Best quality (resolution, HDR, bit depth, audio) always wins, even if it means transcoding."
         }
+        SortMediaSourcesMode::AddonOrder => {
+            "Among streams suited to the device, prefer cached or direct ones that play without transcoding. Otherwise keep the addons' order."
+        }
     }
 }
 
@@ -38,6 +42,7 @@ pub use api_keys::ApiKeysPage;
 pub use branding::BrandingPage;
 pub use collections::CollectionsPage;
 pub use dashboard::DashboardPage;
+pub use database_backup::DatabaseBackupSettingsCard;
 pub use devices::DevicesPage;
 pub use iptv::IptvPage;
 pub use logs::LogsPage;

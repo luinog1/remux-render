@@ -266,7 +266,9 @@ pub fn query(_args: TokenStream, input: TokenStream) -> TokenStream {
                     .contains("Deserialize")
         });
 
-    // Drop struct-level #[serde(rename_all = "...")] — aliases cover all cases.
+    // Drop struct-level #[serde(rename_all = "...")] — aliases cover all cases
+    // when reading. A serialize-only rename_all stays: it sets the names an
+    // SDK writes, e.g. `ParentId`.
     item.attrs
         .retain(|a| {
             if !a
@@ -275,9 +277,11 @@ pub fn query(_args: TokenStream, input: TokenStream) -> TokenStream {
             {
                 return true;
             }
-            !a.to_token_stream()
-                .to_string()
-                .contains("rename_all")
+            let tokens = a
+                .to_token_stream()
+                .to_string();
+            !tokens.contains("rename_all")
+                || (tokens.contains("serialize") && !tokens.contains("deserialize"))
         });
 
     // Inject per-field aliases.
@@ -314,6 +318,23 @@ pub fn query(_args: TokenStream, input: TokenStream) -> TokenStream {
                                 deserialize_with = "::remux_sdks::remux::deserialize_query_bool_from_anything"
                             )]
                         ));
+                    }
+                    None if is_option_uuid(&field.ty) => {
+                        let has_default = has_serde_field_meta(field, "default");
+                        if has_default {
+                            field.attrs.push(syn::parse_quote!(
+                                #[serde(
+                                    deserialize_with = "::remux_sdks::remux::deserialize_option_uuid_empty_as_none"
+                                )]
+                            ));
+                        } else {
+                            field.attrs.push(syn::parse_quote!(
+                                #[serde(
+                                    default,
+                                    deserialize_with = "::remux_sdks::remux::deserialize_option_uuid_empty_as_none"
+                                )]
+                            ));
+                        }
                     }
                     None => {}
                 }
@@ -414,6 +435,37 @@ fn query_bool_kind(ty: &Type) -> Option<QueryBoolKind> {
         .last()
         .filter(|inner| inner.ident == "bool")
         .map(|_| QueryBoolKind::Optional)
+}
+
+/// Whether `ty` is `Option<Uuid>`: clients send an unset id as `""`.
+fn is_option_uuid(ty: &Type) -> bool {
+    let Type::Path(type_path) = ty else {
+        return false;
+    };
+    let Some(segment) = type_path
+        .path
+        .segments
+        .last()
+    else {
+        return false;
+    };
+    if segment.ident != "Option" {
+        return false;
+    }
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return false;
+    };
+    let Some(GenericArgument::Type(Type::Path(inner))) = args
+        .args
+        .first()
+    else {
+        return false;
+    };
+    inner
+        .path
+        .segments
+        .last()
+        .is_some_and(|inner| inner.ident == "Uuid")
 }
 
 /// Returns the case variants of a snake_case field name that differ from the

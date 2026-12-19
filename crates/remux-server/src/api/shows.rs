@@ -35,22 +35,27 @@ pub fn livetv_view_item() -> api::BaseItemDto {
 pub async fn shows_seasons(
     State(state): State<AppState>,
     session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
     ResolvedItem(item): ResolvedItem,
-    Query(mut q): Query<api::GetItemsQuery>,
+    Query(sq): Query<api::SeasonsQuery>,
 ) -> Result<impl IntoResponse> {
+    let mut q = api::GetItemsQuery::from(sq);
     q.parent_id = Some(item.id);
     q.include_item_types = Some(vec![api::MediaType::Season]);
-    if q.sort_by
-        .is_none()
-    {
-        q.sort_by = Some(vec![api::ItemSortBy::IndexNumber]);
-        q.sort_order = Some(vec![api::SortOrder::Ascending]);
-    }
-    let items = get_items(state, session.clone(), q.clone(), true)
+    q.sort_by
+        .get_or_insert_with(|| vec![api::ItemSortBy::IndexNumber]);
+    q.sort_order
+        .get_or_insert_with(|| vec![api::SortOrder::Ascending]);
+    let items = get_items(state.clone(), &user, &session.device, q.clone(), true)
         .await?
         .with_permissions()
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
 
     Ok(Json(serde_json::json!({
         "Items": items.serialized_items(),
@@ -63,15 +68,11 @@ pub async fn shows_seasons(
 pub async fn shows_episodes(
     State(state): State<AppState>,
     session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
     ResolvedItem(item): ResolvedItem,
-    Query(mut q): Query<api::GetItemsQuery>,
+    Query(eq): Query<api::EpisodesQuery>,
 ) -> Result<impl IntoResponse> {
-    // Jellyfin returns every episode unless the client sets a limit; drop the
-    // default that `GetItemsQuery` applies to omitted limits.
-    if q.limit == Some(api::DEFAULT_ITEMS_LIMIT) {
-        q.limit = None;
-    }
-
+    let mut q = api::GetItemsQuery::from(eq);
     // Filter episodes directly so seasons without release dates (notably specials)
     // do not disappear during a season-item lookup.
     if q.season_id
@@ -80,26 +81,21 @@ pub async fn shows_episodes(
         q.parent_index_number = q
             .parent_index_number
             .or(q.season);
-    }
-
-    // Some Jellyfin clients accidentally pass the season ID as the show ID in the path.
-    // If season_id is given, it's sufficient on its own (maps to parent_id in get_items),
-    // so skip setting series_id to avoid filtering by the wrong ID.
-    if q.season_id
-        .is_none()
-    {
+        // Some Jellyfin clients accidentally pass the season ID as the show ID in the path.
+        // If season_id is given, it's sufficient on its own (maps to parent_id in get_items),
+        // so skip setting series_id to avoid filtering by the wrong ID.
         q.series_id = Some(item.id);
     }
     q.include_item_types = Some(vec![api::MediaType::Episode]);
-    if q.sort_by
-        .is_none()
-    {
-        q.sort_by = Some(vec![
-            api::ItemSortBy::ParentIndexNumber,
-            api::ItemSortBy::IndexNumber,
-        ]);
-        q.sort_order = Some(vec![api::SortOrder::Ascending]);
-    }
+    q.sort_by
+        .get_or_insert_with(|| {
+            vec![
+                api::ItemSortBy::ParentIndexNumber,
+                api::ItemSortBy::IndexNumber,
+            ]
+        });
+    q.sort_order
+        .get_or_insert_with(|| vec![api::SortOrder::Ascending]);
     if let Some(start_id) = q
         .start_item_id
         .take()
@@ -108,11 +104,7 @@ pub async fn shows_episodes(
         // picked version's id after a version pick: start at its episode.
         let start_id = crate::services::MediaResolveService::playable_item_id(
             &state.ctx,
-            UserId(
-                session
-                    .user
-                    .id,
-            ),
+            UserId(user.id),
             start_id,
         )
         .await;
@@ -122,10 +114,15 @@ pub async fn shows_episodes(
             let mut all_q = q.clone();
             all_q.limit = None;
             all_q.start_index = None;
-            let all = get_items(state.clone(), session.clone(), all_q, false)
+            let all = get_items(state.clone(), &user, &session.device, all_q, false)
                 .await?
                 .with_client_patches()
-                .build();
+                .build(
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await;
             if let Some(pos) = all
                 .items
                 .iter()
@@ -135,11 +132,16 @@ pub async fn shows_episodes(
             }
         }
     }
-    let items = get_items(state, session.clone(), q.clone(), true)
+    let items = get_items(state.clone(), &user, &session.device, q.clone(), true)
         .await?
         .with_permissions()
         .with_client_patches()
-        .build();
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await;
 
     Ok(Json(serde_json::json!({
         "Items": items.serialized_items(),
@@ -152,8 +154,10 @@ pub async fn shows_episodes(
 pub async fn shows_nextup(
     State(state): State<AppState>,
     session: auth::AuthSession,
-    Query(q): Query<api::GetItemsQuery>,
+    auth::TargetUser(user): auth::TargetUser,
+    Query(nq): Query<api::NextUpQuery>,
 ) -> Result<impl IntoResponse> {
+    let q = api::GetItemsQuery::from(nq);
     // Home-screen call: no seriesId — return one next-up episode per in-progress series.
     // When the unified setting is on, this feed is folded into Continue
     // Watching instead — but only for this seriesId-less aggregate call; a
@@ -179,7 +183,7 @@ pub async fn shows_nextup(
             })
             .into_response());
         }
-        return shows_nextup_all(state, session, q)
+        return shows_nextup_all(state, &user, &session.device, q)
             .await
             .map(IntoResponse::into_response);
     }
@@ -193,9 +197,7 @@ pub async fn shows_nextup(
     let enable_resumable = q
         .enable_resumable
         .unwrap_or(true);
-    let user_id = session
-        .user
-        .id;
+    let user_id = user.id;
 
     let server_config = db::Settings::get_config_or_default(
         &state
@@ -256,35 +258,43 @@ pub async fn shows_nextup(
     let state_for =
         |e: &db::Media| -> Option<&db::UserMediaState> { states.get(&e.id) };
 
-    // 1. Resumable: partially-watched episode
-    let mut next_ep: Option<&db::Media> = None;
-    if enable_resumable {
-        next_ep = episodes
+    // Never resurrect an old unfinished episode after the user has watched a
+    // later one. Stale partials from previous sessions must not roll Next Up
+    // backwards (for example, Friends S4E1 when S4E18 was already watched).
+    let last_played_pos = episodes
+        .iter()
+        .rposition(|e| state_for(e).is_some_and(|s| s.play_count > 0));
+    let first_after_played = last_played_pos.map_or(0, |pos| pos + 1);
+    let mut next_ep = if enable_resumable {
+        episodes
             .iter()
+            .skip(first_after_played)
             .find(|e| {
                 state_for(e)
-                    .map_or(false, |s| s.play_count == 0 && s.playback_position > 0)
-            });
-    }
+                    .is_some_and(|s| s.play_count == 0 && s.playback_position > 0)
+            })
+    } else {
+        None
+    };
 
-    // 2. First unplayed episode after the last fully-played episode
     if next_ep.is_none() {
-        let last_played_pos = episodes
-            .iter()
-            .rposition(|e| state_for(e).map_or(false, |s| s.play_count > 0));
-
         next_ep = if let Some(pos) = last_played_pos {
-            episodes.get(pos + 1)
+            episodes
+                .get(pos + 1..)
+                .and_then(|rest| {
+                    rest.iter()
+                        .find(|e| {
+                            e.parent_idx
+                                .is_none_or(|s| s > 0)
+                        })
+                })
         } else if !disable_first {
-            // Nothing watched yet — show first regular (Season 1+) episode,
-            // skipping Season 0 specials just like Jellyfin server does.
             episodes
                 .iter()
                 .find(|e| {
                     e.parent_idx
-                        .map_or(true, |s| s > 0)
+                        .is_none_or(|s| s > 0)
                 })
-                .or_else(|| episodes.first())
         } else {
             None
         };
@@ -312,7 +322,15 @@ pub async fn shows_nextup(
     .await
     .unwrap_or_default();
 
-    let mut item = api::db_media_to_item(ep.clone(), false);
+    let translations = user
+        .translations(
+            &state
+                .ctx
+                .db,
+            [&ep],
+        )
+        .await;
+    let mut item = api::db_media_to_item(ep.clone(), false, &translations);
     if let Some(s) = state_for(&ep) {
         item.user_data = Some(api::db_state_to_dto(s.clone(), &ep));
     }
@@ -329,12 +347,9 @@ pub async fn shows_nextup(
 /// Select the next episode per started series, with its release-aware sort key.
 pub(crate) async fn next_up_candidates(
     state: &AppState,
-    session: &auth::AuthSession,
+    user_id: Uuid,
     q: &api::GetItemsQuery,
 ) -> Result<Vec<(db::Media, chrono::DateTime<chrono::Utc>)>> {
-    let user_id = session
-        .user
-        .id;
     let enable_resumable = q
         .enable_resumable
         .unwrap_or(true);
@@ -468,26 +483,38 @@ pub(crate) async fn next_up_candidates(
 
         let state_for = |e: &db::Media| states_map.get(&e.id);
 
-        let mut next_ep: Option<&db::Media> = None;
-        if enable_resumable {
-            next_ep = episodes
+        // Start searching for resumable episodes after the furthest *watched*
+        // episode. A stale older partial must not win just because it occurs
+        // first in season order.
+        let last_played_pos = episodes
+            .iter()
+            .rposition(|e| state_for(e).is_some_and(|s| s.play_count > 0));
+        let first_after_played = last_played_pos.map_or(0, |pos| pos + 1);
+        let mut next_ep = if enable_resumable {
+            episodes
                 .iter()
+                .skip(first_after_played)
                 .find(|e| {
                     state_for(e)
-                        .map_or(false, |s| s.play_count == 0 && s.playback_position > 0)
-                });
-        }
+                        .is_some_and(|s| s.play_count == 0 && s.playback_position > 0)
+                })
+        } else {
+            None
+        };
         if next_ep.is_none() {
-            let last_played_pos = episodes
-                .iter()
-                .rposition(|e| state_for(e).map_or(false, |s| s.play_count > 0));
             if let Some(pos) = last_played_pos {
-                let candidate = episodes.get(pos + 1);
-                // Mirror Jellyfin: when EnableResumable=false, skip a candidate that
-                // is already in-progress — the user should resume or mark it watched.
+                let candidate = episodes
+                    .get(pos + 1..)
+                    .and_then(|rest| {
+                        rest.iter()
+                            .find(|e| {
+                                e.parent_idx
+                                    .is_none_or(|s| s > 0)
+                            })
+                    });
                 next_ep = if !enable_resumable {
                     candidate.filter(|e| {
-                        !state_for(e).map_or(false, |s| s.playback_position > 0)
+                        !state_for(e).is_some_and(|s| s.playback_position > 0)
                     })
                 } else {
                     candidate
@@ -543,10 +570,11 @@ pub(crate) async fn next_up_candidates(
 
 async fn shows_nextup_all(
     state: AppState,
-    session: auth::AuthSession,
+    user: &db::User,
+    device: &auth::Device,
     q: api::GetItemsQuery,
-) -> Result<impl IntoResponse> {
-    let candidates = next_up_candidates(&state, &session, &q).await?;
+) -> Result<Json<serde_json::Value>> {
+    let candidates = next_up_candidates(&state, user.id, &q).await?;
     if candidates.is_empty() {
         return Ok(Json(serde_json::json!({
             "Items": [],
@@ -570,11 +598,16 @@ async fn shows_nextup_all(
     query.strict_item_filters = true;
     query.start_index = None;
     query.limit = Some(order.len() as u32);
-    let mut items = get_items(state, session, query, false)
+    let mut items = get_items(state.clone(), user, device, query, false)
         .await?
         .with_permissions()
         .with_client_patches()
-        .build()
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await
         .items;
     items.sort_by_key(|item| order[&item.id]);
     let total = items.len() as i64;
@@ -602,16 +635,10 @@ async fn shows_nextup_all(
 #[get("/shows/upcoming")]
 pub async fn shows_upcoming(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
     Query(q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
-    let user_id = q
-        .user_id
-        .unwrap_or(
-            session
-                .user
-                .id,
-        );
+    let user_id = user.id;
 
     // Use the current instant so episodes stored at midnight UTC cannot fill the
     // page after they have already aired. Jellyfin's date-only grace period is
@@ -656,8 +683,7 @@ pub async fn shows_upcoming(
         }
     }
 
-    let policy = session
-        .user
+    let policy = user
         .policy
         .as_ref();
     let result = db::Media::get_by_filter(
@@ -716,6 +742,14 @@ pub async fn shows_upcoming(
     )
     .await?;
 
+    let translations = user
+        .translations(
+            &state
+                .ctx
+                .db,
+            &result.records,
+        )
+        .await;
     let items = result
         .records
         .into_iter()
@@ -725,6 +759,7 @@ pub async fn shows_upcoming(
                 false,
                 q.fields
                     .as_deref(),
+                &translations,
             )
         })
         .collect::<Vec<_>>();
@@ -743,7 +778,6 @@ pub async fn shows_upcoming(
 #[query]
 #[derive(Debug, Default)]
 pub struct GetShowRecommendationsQuery {
-    pub user_id: Option<Uuid>,
     pub parent_id: Option<Uuid>,
     pub category_limit: Option<u32>,
     pub item_limit: Option<u32>,
@@ -752,27 +786,27 @@ pub struct GetShowRecommendationsQuery {
 #[get("/shows/recommendations")]
 pub async fn shows_recommendations(
     State(state): State<AppState>,
-    session: auth::AuthSession,
+    auth::TargetUser(user): auth::TargetUser,
     Query(q): Query<GetShowRecommendationsQuery>,
 ) -> Result<impl IntoResponse> {
-    let user_id = q
-        .user_id
-        .unwrap_or(
-            session
-                .user
-                .id,
-        );
     let categories = super::movies::build_recommendations(
         &state
             .ctx
             .db,
-        user_id,
+        user.id,
         q.parent_id,
         db::MediaKind::Series,
         q.category_limit
             .unwrap_or(5) as usize,
         q.item_limit
             .unwrap_or(8),
+        user.metadata_language(
+            &state
+                .ctx
+                .db,
+        )
+        .await
+        .as_ref(),
     )
     .await?;
     Ok(Json(categories))
@@ -1478,6 +1512,83 @@ pub(crate) mod test {
                 .simple()
                 .to_string(),
         );
+    }
+
+    #[tokio::test]
+    async fn nextup_skips_stale_partials_before_furthest_watched_episode() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use chrono::{Duration, Utc};
+        use http::header::HeaderValue;
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let (series, episodes) = insert_series_with_episodes(
+            db,
+            "FriendsContinueWatchingRegression",
+            &["S4E1", "S4E9", "S4E14", "S4E16", "S4E18", "S4E19"],
+        )
+        .await;
+        let old = Utc::now().naive_utc() - Duration::days(11);
+        let recent = Utc::now().naive_utc();
+        insert_state(db, user.id, episodes[0].id, 0, 201, None, Some(old)).await;
+        insert_state(db, user.id, episodes[1].id, 0, 800, None, Some(old)).await;
+        insert_state(
+            db,
+            user.id,
+            episodes[3].id,
+            1,
+            0,
+            Some(recent),
+            Some(recent),
+        )
+        .await;
+        insert_state(
+            db,
+            user.id,
+            episodes[4].id,
+            1,
+            0,
+            Some(recent),
+            Some(recent),
+        )
+        .await;
+
+        for path in [
+            "/shows/nextup".to_string(),
+            "/shows/nextup?EnableResumable=false".to_string(),
+            format!("/shows/nextup?SeriesId={}", series.id),
+            format!("/shows/nextup?SeriesId={}&EnableResumable=false", series.id),
+        ] {
+            let resp = server
+                .get(&path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                )
+                .await;
+            let body: serde_json::Value = resp.json();
+            let items = body["Items"]
+                .as_array()
+                .unwrap();
+            assert_eq!(items.len(), 1, "{path}: expected one Next Up episode");
+            assert_eq!(
+                items[0]["Id"]
+                    .as_str()
+                    .unwrap(),
+                episodes[5]
+                    .id
+                    .simple()
+                    .to_string(),
+                "{path}: stale S4E1/S4E9 must not beat S4E19"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2310,10 +2421,7 @@ pub(crate) mod test {
             .unwrap();
 
         let resp = server
-            .get(&format!(
-                "/shows/{}/seasons?userId={}",
-                series.id, series.id
-            ))
+            .get(&format!("/shows/{}/seasons", series.id))
             .add_header(
                 http::header::AUTHORIZATION,
                 HeaderValue::from_str(&auth).unwrap(),
@@ -2463,6 +2571,149 @@ pub(crate) mod test {
         );
     }
 
+    /// A season without dates of its own is shown once it has a released
+    /// episode (TMDB's season list often carries no date, e.g. most of One
+    /// Piece's seasons).
+    #[tokio::test]
+    async fn seasons_shows_null_date_season_with_a_released_episode() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use chrono::Utc;
+        use http::header::HeaderValue;
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+
+        let cfg = api::ServerConfiguration {
+            filter_by_digital_release_date: true,
+            digital_release_buffer_days: 0,
+            ..Default::default()
+        };
+        db::Settings::set_config(db, &cfg)
+            .await
+            .unwrap();
+
+        let now = Utc::now().naive_utc();
+        let past = now - chrono::Duration::days(365);
+
+        let mut series = db::Media {
+            id: uuid::Uuid::from(&db::MediaIdRaw {
+                kind: db::MediaKind::Series,
+                external_ids: db::ExternalIds {
+                    imdb: db::NonEmptyString::try_new(
+                        "tt_seasons_null_aired_001".to_string(),
+                    )
+                    .ok(),
+                    ..Default::default()
+                },
+                season: None,
+                episode: None,
+            }),
+            title: "NullAiredSeries".to_string(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new(
+                    "tt_seasons_null_aired_001".to_string(),
+                )
+                .ok(),
+                ..Default::default()
+            },
+            digital_released_at: Some(past),
+            released_at: Some(past),
+            ..Default::default()
+        };
+        series
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut season1 = db::Media {
+            id: crate::common::stable_media_uuid(
+                &db::MediaKind::Season,
+                &format!("{}:1", series.id),
+            ),
+            title: "Season 1".to_string(),
+            kind: db::MediaKind::Season,
+            grandparent_id: Some(series.id),
+            parent_id: Some(series.id),
+            idx: Some(1),
+            digital_released_at: Some(past),
+            released_at: Some(past),
+            ..Default::default()
+        };
+        season1
+            .save(db)
+            .await
+            .unwrap();
+
+        // Season 2: TVDB knows it exists but has no air date yet.
+        let mut season2 = db::Media {
+            id: crate::common::stable_media_uuid(
+                &db::MediaKind::Season,
+                &format!("{}:2", series.id),
+            ),
+            title: "Season 2".to_string(),
+            kind: db::MediaKind::Season,
+            grandparent_id: Some(series.id),
+            parent_id: Some(series.id),
+            idx: Some(2),
+            digital_released_at: None,
+            released_at: None,
+            ..Default::default()
+        };
+        season2
+            .save(db)
+            .await
+            .unwrap();
+        let mut episode = db::Media {
+            id: crate::common::stable_media_uuid(
+                &db::MediaKind::Episode,
+                &format!("{}:2:1", series.id),
+            ),
+            title: "Aired".to_string(),
+            kind: db::MediaKind::Episode,
+            grandparent_id: Some(series.id),
+            parent_id: Some(season2.id),
+            parent_idx: Some(2),
+            idx: Some(1),
+            released_at: Some(past),
+            ..Default::default()
+        };
+        episode
+            .save(db)
+            .await
+            .unwrap();
+
+        let resp = server
+            .get(&format!("/shows/{}/seasons", series.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+
+        let body: serde_json::Value = resp.json();
+        let items = body["Items"]
+            .as_array()
+            .unwrap();
+
+        let numbers: Vec<i64> = items
+            .iter()
+            .map(|i| {
+                i["IndexNumber"]
+                    .as_i64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            numbers,
+            vec![1, 2],
+            "Season 2 has an aired episode; got: {items:?}"
+        );
+    }
+
     #[tokio::test]
     async fn episodes_filters_by_season_number_including_specials() {
         use crate::integration_test::{auth_header_with_token, authenticated_server};
@@ -2590,5 +2841,220 @@ pub(crate) mod test {
                 Some(expected.len() as i64)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn shows_episodes_preserves_explicit_limit_250() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use http::header::HeaderValue;
+
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let mut series = db::Media {
+            title: "Long Show".into(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt7900001".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        series
+            .save(db)
+            .await
+            .unwrap();
+        let season_id = crate::common::stable_media_uuid(
+            &db::MediaKind::Season,
+            &format!("{}:1", series.id),
+        );
+        let mut season = db::Media {
+            id: season_id,
+            title: "Season 1".into(),
+            kind: db::MediaKind::Season,
+            parent_id: Some(series.id),
+            grandparent_id: Some(series.id),
+            idx: Some(1),
+            ..Default::default()
+        };
+        season
+            .save(db)
+            .await
+            .unwrap();
+        let aired = NaiveDate::from_ymd_opt(2020, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0);
+        for idx in 1..=260i64 {
+            let mut ep = db::Media {
+                title: format!("Ep {idx}"),
+                kind: db::MediaKind::Episode,
+                parent_id: Some(season_id),
+                grandparent_id: Some(series.id),
+                parent_idx: Some(1),
+                idx: Some(idx),
+                released_at: aired,
+                ..Default::default()
+            };
+            ep.save(db)
+                .await
+                .unwrap();
+        }
+
+        let resp = server
+            .get(&format!("/shows/{}/episodes?limit=250", series.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert_eq!(
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            250,
+            "explicit limit=250 must not be cleared"
+        );
+        assert_eq!(body["TotalRecordCount"], 260);
+    }
+
+    #[tokio::test]
+    async fn next_up_skips_s00_specials_when_special_is_played() {
+        use chrono::NaiveDate;
+        use http::header::HeaderValue;
+
+        let (server, guard, token) =
+            crate::integration_test::authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = crate::integration_test::auth_header_with_token(&token);
+        let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+
+        let mut series = db::Media {
+            title: "Specials NextUp Show".into(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                imdb: db::NonEmptyString::try_new("tt8888001".to_string()).ok(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        series
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut s0 = db::Media {
+            title: "Specials".into(),
+            kind: db::MediaKind::Season,
+            parent_id: Some(series.id),
+            grandparent_id: Some(series.id),
+            idx: Some(0),
+            ..Default::default()
+        };
+        s0.save(db)
+            .await
+            .unwrap();
+
+        let mut s1 = db::Media {
+            title: "Season 1".into(),
+            kind: db::MediaKind::Season,
+            parent_id: Some(series.id),
+            grandparent_id: Some(series.id),
+            idx: Some(1),
+            ..Default::default()
+        };
+        s1.save(db)
+            .await
+            .unwrap();
+
+        let aired = NaiveDate::from_ymd_opt(2020, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+
+        let mut s0e1 = db::Media {
+            title: "S00E01".into(),
+            kind: db::MediaKind::Episode,
+            parent_id: Some(s0.id),
+            grandparent_id: Some(series.id),
+            parent_idx: Some(0),
+            idx: Some(1),
+            released_at: Some(aired),
+            digital_released_at: Some(aired),
+            ..Default::default()
+        };
+        s0e1.save(db)
+            .await
+            .unwrap();
+
+        let mut s0e2 = db::Media {
+            title: "S00E02".into(),
+            kind: db::MediaKind::Episode,
+            parent_id: Some(s0.id),
+            grandparent_id: Some(series.id),
+            parent_idx: Some(0),
+            idx: Some(2),
+            released_at: Some(aired),
+            digital_released_at: Some(aired),
+            ..Default::default()
+        };
+        s0e2.save(db)
+            .await
+            .unwrap();
+
+        let mut s1e1 = db::Media {
+            title: "S01E01".into(),
+            kind: db::MediaKind::Episode,
+            parent_id: Some(s1.id),
+            grandparent_id: Some(series.id),
+            parent_idx: Some(1),
+            idx: Some(1),
+            released_at: Some(aired),
+            digital_released_at: Some(aired),
+            ..Default::default()
+        };
+        s1e1.save(db)
+            .await
+            .unwrap();
+
+        let state = db::UserMediaState {
+            user_id,
+            media_id: s0e1.id,
+            play_count: 1,
+            played_at: Some(aired),
+            last_played_at: Some(aired),
+            ..Default::default()
+        };
+        state
+            .save(db)
+            .await
+            .unwrap();
+
+        let resp: serde_json::Value = server
+            .get(&format!("/shows/nextup?SeriesId={}", series.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth).unwrap(),
+            )
+            .await
+            .json();
+        let items = resp["Items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(items.len(), 1, "expected 1 next-up episode: {resp}");
+        assert_eq!(
+            items[0]["Name"].as_str(),
+            Some("S01E01"),
+            "NextUp should skip S00E02 special and recommend S01E01"
+        );
     }
 }

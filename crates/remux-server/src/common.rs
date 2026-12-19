@@ -12,7 +12,31 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::sdks;
+use nutype::nutype;
+
+/// One shared Hunch pipeline for the process. Constructing it compiles every
+/// rule regex, so it must never be built per file, stream or request.
+pub(crate) fn hunch() -> &'static hunch::Pipeline {
+    static PIPELINE: OnceLock<hunch::Pipeline> = OnceLock::new();
+    PIPELINE.get_or_init(hunch::Pipeline::new)
+}
 use uuid::Uuid;
+
+/// An http(s) address with a host.
+#[nutype(
+    sanitize(trim),
+    validate(predicate = is_http_url),
+    derive(Clone, Debug, PartialEq, Eq, Hash, AsRef, Display, Serialize, Deserialize)
+)]
+pub struct HttpUrl(String);
+
+fn is_http_url(s: &str) -> bool {
+    url::Url::parse(s).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.host_str()
+                .is_some()
+    })
+}
 
 static SERVER_ID: OnceLock<String> = OnceLock::new();
 static TMDB_RATE_LIMIT: OnceLock<sdks::SharedRateLimit> = OnceLock::new();
@@ -20,12 +44,18 @@ static ADDON_RATE_LIMITS: OnceLock<
     std::sync::Mutex<HashMap<Uuid, sdks::SharedRateLimit>>,
 > = OnceLock::new();
 
+/// Requests a second sent to TMDB, below the limit of about 50 a second it
+/// documents per IP address.
+pub(crate) const TMDB_REQUESTS_PER_SECOND: u32 = 40;
+
 /// TMDB clients are built in a few independent paths. They must still share
 /// one cooldown, otherwise concurrent metadata refreshes each evade a 429 by
-/// constructing their own client.
+/// constructing their own client. The same value paces them: a refresh fans
+/// out over items, seasons and languages at once, and those bursts are what
+/// drew TMDB's 429s and the retries after them.
 pub(crate) fn tmdb_rate_limit() -> sdks::SharedRateLimit {
     TMDB_RATE_LIMIT
-        .get_or_init(sdks::SharedRateLimit::new)
+        .get_or_init(|| sdks::SharedRateLimit::paced(TMDB_REQUESTS_PER_SECOND))
         .clone()
 }
 
@@ -342,6 +372,37 @@ impl HideConsole for tokio::process::Command {
 }
 
 #[cfg(test)]
+mod tmdb_pace_tests {
+    use super::*;
+
+    /// Five TMDB requests in a row take at least four slots. Other tests
+    /// share the pace, which only makes them take longer.
+    #[tokio::test]
+    async fn tmdb_requests_are_paced() {
+        let tmdb = httpmock::MockServer::start();
+        let providers = tmdb.mock(|when, then| {
+            when.path("/tv/1/watch/providers");
+            then.status(200)
+                .json_body(serde_json::json!({ "id": 1, "results": {} }));
+        });
+        let client = tmdb_client_from_config(&Default::default(), &tmdb.base_url())
+            .expect("tmdb client");
+
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            client
+                .execute(sdks::tmdb::TvWatchProvidersEndpoint { series_id: 1 })
+                .await
+                .unwrap();
+        }
+
+        providers.assert_hits(5);
+        let slot = std::time::Duration::from_secs(1) / TMDB_REQUESTS_PER_SECOND;
+        assert!(started.elapsed() >= slot * 4, "{:?}", started.elapsed());
+    }
+}
+
+#[cfg(test)]
 mod progress_tests {
     use super::*;
 
@@ -388,5 +449,32 @@ mod progress_tests {
             "expected ~33.3%, got {}",
             read(&atomic)
         );
+    }
+}
+
+#[cfg(test)]
+mod http_url_tests {
+    use super::HttpUrl;
+
+    #[test]
+    fn takes_only_http_addresses_with_a_host() {
+        assert_eq!(
+            HttpUrl::try_new(" https://logos.example/1.png ")
+                .unwrap()
+                .into_inner(),
+            "https://logos.example/1.png"
+        );
+        assert!(HttpUrl::try_new("http://logos.example/1.png").is_ok());
+        for junk in [
+            "",
+            "[",
+            r#"[""]"#,
+            "http://",
+            "http://[",
+            "logo.png",
+            "ftp://logos.example/3.png",
+        ] {
+            assert!(HttpUrl::try_new(junk).is_err(), "{junk:?}");
+        }
     }
 }

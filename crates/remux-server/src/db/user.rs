@@ -44,6 +44,53 @@ pub struct UserFilter {
 }
 
 impl User {
+    /// This user's metadata language when it differs from the server
+    /// default.
+    pub async fn metadata_language(
+        &self,
+        db: &SqlitePool,
+    ) -> Option<remux_sdks::remux::MetadataLanguage> {
+        let config = &self
+            .configuration
+            .as_ref()?
+            .0;
+        config
+            .remux
+            .as_ref()?
+            .metadata_language
+            .as_ref()?;
+        let server = crate::db::Settings::get_config_or_default(db).await;
+        config.metadata_language_override(
+            server
+                .preferred_metadata_language
+                .as_deref(),
+        )
+    }
+
+    /// Titles and overviews of `media` in this user's metadata language.
+    pub async fn translations<'a>(
+        &self,
+        db: &SqlitePool,
+        media: impl IntoIterator<Item = &'a crate::db::Media>,
+    ) -> crate::db::Translations {
+        crate::db::Translations::load(
+            db,
+            self.metadata_language(db)
+                .await
+                .as_ref(),
+            media,
+        )
+        .await
+    }
+
+    /// The admin turned this account off (`Policy.IsDisabled`): it can't sign
+    /// in, and the tokens it already has stop working.
+    pub fn is_disabled(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|p| p.is_disabled)
+    }
+
     pub async fn save(&mut self, db: &SqlitePool) -> Result<()> {
         sqlx::query(
             r#"
@@ -100,7 +147,18 @@ impl User {
         id: &Uuid,
         config: &crate::api::UserConfiguration,
     ) -> Result<()> {
-        let json = sqlx::types::Json(config.clone());
+        let mut config = config.clone();
+        if config
+            .remux
+            .is_none()
+        {
+            let stored = Self::get_by_id(db, id)
+                .await?
+                .and_then(|u| u.configuration)
+                .map(|c| c.0);
+            config.keep_remux_extension_from(stored.as_ref());
+        }
+        let json = sqlx::types::Json(config);
         sqlx::query(r#"UPDATE users SET configuration = ?1 WHERE id = ?2"#)
             .bind(&json)
             .bind(id)
@@ -148,6 +206,10 @@ impl User {
         Ok(results)
     }
 
+    /// The user with this name, ignoring case as Jellyfin does
+    /// (`UserManager.GetUserByName`). If users whose names differ only in case
+    /// already exist, the exact match wins. SQLite's `NOCASE` folds ASCII
+    /// letters only.
     pub async fn get_by_username(
         db: &SqlitePool,
         username: &str,
@@ -156,7 +218,9 @@ impl User {
             r#"
         SELECT *
         FROM users
-        WHERE username = ?1
+        WHERE username = ?1 COLLATE NOCASE
+        ORDER BY username = ?1 DESC
+        LIMIT 1
         "#,
         )
         .bind(username)
@@ -287,6 +351,16 @@ impl User {
             .execute(db)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// The most a source picked for this user should need, from the policy's
+    /// `RemoteClientBitrateLimit`; `None` when it is 0 (no limit). Remux has
+    /// no local network to exempt, so it holds for all of the user's clients.
+    pub fn bitrate_limit(&self) -> Option<i64> {
+        self.policy
+            .as_deref()
+            .map(|p| p.remote_client_bitrate_limit)
+            .filter(|b| *b > 0)
     }
 
     pub fn can_remote_control_others(&self) -> bool {
@@ -550,6 +624,38 @@ pub(super) async fn load_ancestor_ext(
 }
 
 impl UserMediaState {
+    /// The rows `user_id` already has for `media_ids`, keyed by media id. A
+    /// cheap first look for bulk writers: it skips the identity match
+    /// [`Self::get_or_new`] does, so a missing entry is not proof of no state.
+    pub async fn get_many_by_media_ids(
+        db: &SqlitePool,
+        user_id: Uuid,
+        media_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Self>> {
+        let mut out = HashMap::with_capacity(media_ids.len());
+        for chunk in media_ids.chunks(super::media::SQLITE_VAR_LIMIT - 1) {
+            let mut qb = sqlx::QueryBuilder::new(
+                "SELECT * FROM user_media_state WHERE user_id = ",
+            );
+            qb.push_bind(user_id);
+            qb.push(" AND media_id IN (");
+            let mut list = qb.separated(", ");
+            for id in chunk {
+                list.push_bind(*id);
+            }
+            qb.push(")");
+            let rows: Vec<Self> = qb
+                .build_query_as()
+                .fetch_all(db)
+                .await?;
+            out.extend(
+                rows.into_iter()
+                    .map(|row| (row.media_id, row)),
+            );
+        }
+        Ok(out)
+    }
+
     pub async fn get_by_user_and_media(
         db: &SqlitePool,
         user: &User,
@@ -1144,13 +1250,18 @@ impl UserMediaState {
     /// * `source_id` – the media source those selections were made on. An
     ///   index means nothing in another release, so a change of source drops
     ///   the index of the other kind that this report leaves unchanged.
-    /// * `runtime_seconds` – when `Some`, the 90 % "mark as watched" threshold
-    ///   is applied. Pass `None` for progress updates (no watched-check) and
-    ///   `Some(media.runtime)` for stop events.
+    /// * `runtime_seconds` – the length the position is judged against. When
+    ///   `Some`, the resume and played thresholds are applied, as Jellyfin's
+    ///   `UpdatePlayState` does for both progress and stop reports. `None` (no
+    ///   known length) only saves the position unless `outro_start_ticks` is
+    ///   crossed.
+    /// - `outro_start_ticks`: start of the played release's outro segment, when
+    ///   known on stop. A position at or past a positive outro start counts as
+    ///   played, the same as passing `MaxResumePct`.
     ///
     /// Returns whether this report crossed the played threshold, which is
-    /// always `false` when `runtime_seconds` is `None` because no threshold
-    /// was applied.
+    /// always `false` when `runtime_seconds` is `None` and no outro marker was
+    /// crossed.
     pub async fn update_playback(
         db: &SqlitePool,
         user: &User,
@@ -1160,6 +1271,7 @@ impl UserMediaState {
         subtitle_idx: Option<i64>,
         source_id: Option<Uuid>,
         runtime_seconds: Option<i64>,
+        outro_start_ticks: Option<i64>,
     ) -> Result<bool> {
         let mut ms = Self::get_or_new(db, user, media).await?;
         let position_seconds = position_ticks / 10_000_000;
@@ -1187,7 +1299,9 @@ impl UserMediaState {
             ms.subtitle_idx = Some(idx);
         }
 
-        // On stop events apply resume/played thresholds from server config.
+        // Apply the resume and played thresholds from the server config.
+        let past_outro =
+            outro_start_ticks.is_some_and(|start| start > 0 && position_ticks >= start);
         let crossed_played_threshold = if let Some(runtime) = runtime_seconds {
             let server_config = Settings::get_config_or_default(db).await;
             let min_pct = server_config
@@ -1200,7 +1314,12 @@ impl UserMediaState {
                 .min_resume_duration_seconds
                 .unwrap_or(90);
 
-            let played = runtime > 0 && position_seconds >= runtime * max_pct / 100;
+            // Past the played percentage, within a second of the end (as in
+            // Jellyfin's `UpdatePlayState`), or at/past the release's outro.
+            let played = past_outro
+                || (runtime > 0
+                    && (position_seconds >= runtime * max_pct / 100
+                        || position_ticks >= (runtime - 1) * 10_000_000));
             let no_resume = runtime > 0
                 && (runtime < min_duration
                     || position_seconds < runtime * min_pct / 100);
@@ -1237,6 +1356,23 @@ impl UserMediaState {
                     .await?;
             }
             played
+        } else if past_outro {
+            let server_config = Settings::get_config_or_default(db).await;
+            ms.playback_position = 0;
+            ms.save(db)
+                .await?;
+            media
+                .mark_played(db, user, true, server_config.release_date_threshold())
+                .await?;
+            sqlx::query(
+                "UPDATE user_media_state SET playback_position = 0 \
+                 WHERE user_id = ? AND media_id = ?",
+            )
+            .bind(user.id)
+            .bind(media.id)
+            .execute(db)
+            .await?;
+            true
         } else {
             ms.save(db)
                 .await?;
@@ -1567,10 +1703,8 @@ impl JellyfinDisplayPrefs {
             r#"
             INSERT INTO jellyfin_display_prefs (id, user_id, client, data)
             VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT(id) DO UPDATE SET
-                user_id = excluded.user_id,
-                client  = excluded.client,
-                data    = excluded.data
+            ON CONFLICT(id, user_id, client) DO UPDATE SET
+                data = excluded.data
             "#,
         )
         .bind(&self.id)
@@ -1842,6 +1976,7 @@ mod playback_threshold_tests {
             None,
             None,
             media.runtime,
+            None,
         )
         .await
         .unwrap()
@@ -1904,10 +2039,164 @@ mod playback_threshold_tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
         assert!(!crossed, "no runtime means no threshold was applied");
+    }
+
+    #[tokio::test]
+    async fn a_position_within_a_second_of_the_end_is_played() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let mut config = db::Settings::get_config_or_default(&ctx.db).await;
+        config.max_resume_pct = Some(100);
+        db::Settings::set_config(&ctx.db, &config)
+            .await
+            .unwrap();
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let media = crate::integration_test::seed_movie(ctx).await;
+
+        let played = |at: i64| {
+            UserMediaState::update_playback(
+                &ctx.db,
+                &user,
+                &media,
+                at,
+                None,
+                None,
+                None,
+                media.runtime,
+                None,
+            )
+        };
+        assert!(
+            !played(ticks(RUNTIME - 2))
+                .await
+                .unwrap()
+        );
+        assert!(
+            played(ticks(RUNTIME) - 5_000_000)
+                .await
+                .unwrap(),
+            "half a second before the end counts as played"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_at_or_past_outro_marks_played_below_max_resume_pct() {
+        let (_s, guard) = new_test_server()
+            .await
+            .unwrap();
+        let ctx = &guard.0;
+        let user = db::User::get_by_username(&ctx.db, "test")
+            .await
+            .unwrap()
+            .unwrap();
+        let media = crate::integration_test::seed_movie(ctx).await;
+        let outro_start = ticks(RUNTIME * 80 / 100);
+
+        // Before outro (75%): stays resumable, not played.
+        assert!(
+            !UserMediaState::update_playback(
+                &ctx.db,
+                &user,
+                &media,
+                ticks(RUNTIME * 75 / 100),
+                None,
+                None,
+                None,
+                media.runtime,
+                Some(outro_start),
+            )
+            .await
+            .unwrap()
+        );
+        let state = UserMediaState::get_or_new(&ctx.db, &user, &media)
+            .await
+            .unwrap();
+        assert_eq!(state.playback_position, RUNTIME * 75 / 100);
+        assert!(
+            state
+                .played_at
+                .is_none()
+        );
+
+        // Zero or negative outro start is ignored.
+        assert!(
+            !UserMediaState::update_playback(
+                &ctx.db,
+                &user,
+                &media,
+                0,
+                None,
+                None,
+                None,
+                media.runtime,
+                Some(0),
+            )
+            .await
+            .unwrap()
+        );
+
+        // At outro start (80% < 90% MaxResumePct): marks played and zeroes position.
+        assert!(
+            UserMediaState::update_playback(
+                &ctx.db,
+                &user,
+                &media,
+                outro_start,
+                None,
+                None,
+                None,
+                media.runtime,
+                Some(outro_start),
+            )
+            .await
+            .unwrap()
+        );
+        let state = UserMediaState::get_or_new(&ctx.db, &user, &media)
+            .await
+            .unwrap();
+        assert_eq!(state.playback_position, 0);
+        assert!(
+            state
+                .played_at
+                .is_some()
+        );
+
+        // Even without runtime_seconds, crossing outro_start marks played.
+        let media_no_runtime = crate::integration_test::seed_movie(ctx).await;
+        assert!(
+            UserMediaState::update_playback(
+                &ctx.db,
+                &user,
+                &media_no_runtime,
+                outro_start,
+                None,
+                None,
+                None,
+                None,
+                Some(outro_start),
+            )
+            .await
+            .unwrap()
+        );
+        let state_no_rt = UserMediaState::get_or_new(&ctx.db, &user, &media_no_runtime)
+            .await
+            .unwrap();
+        assert_eq!(state_no_rt.playback_position, 0);
+        assert!(
+            state_no_rt
+                .played_at
+                .is_some()
+        );
     }
 }
 
@@ -1926,6 +2215,7 @@ mod live_tv_position_tests {
             user,
             media,
             212 * 10_000_000,
+            None,
             None,
             None,
             None,
@@ -2000,6 +2290,7 @@ mod live_tv_position_tests {
             None,
             None,
             program.runtime,
+            None,
         )
         .await
         .unwrap();
@@ -2034,6 +2325,7 @@ mod remembered_index_tests {
         let report = |audio, subtitle, release| {
             UserMediaState::update_playback(
                 &ctx.db, &user, &media, 10_000_000, audio, subtitle, release, None,
+                None,
             )
         };
         let indexes = || async {
