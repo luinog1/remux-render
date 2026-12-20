@@ -3005,19 +3005,16 @@ mod tests {
 
     #[test]
     fn manifest_url_converts_torrentwl_stremio_link() {
-        let url = StremioManifestUrl::try_new(
-            "stremio://luinog.prod.page/manifest.json",
-        )
-        .unwrap();
+        let url =
+            StremioManifestUrl::try_new("stremio://luinog.prod.page/manifest.json")
+                .unwrap();
         assert_eq!(url.as_str(), "https://luinog.prod.page/");
     }
 
     #[test]
     fn manifest_url_converts_uppercase_stremio_scheme() {
-        let url = StremioManifestUrl::try_new(
-            "STREMIO://example.com/manifest.json",
-        )
-        .unwrap();
+        let url =
+            StremioManifestUrl::try_new("STREMIO://example.com/manifest.json").unwrap();
         assert_eq!(url.as_str(), "https://example.com/");
     }
 
