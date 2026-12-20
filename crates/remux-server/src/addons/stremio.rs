@@ -186,6 +186,12 @@ pub(super) fn parse_manifest_info(
         // even when a query string is present (a plain suffix match would miss
         // "…/manifest.json?apikey=abc" because the string doesn't end with the suffix).
         if let Ok(mut url) = url::Url::parse(s.trim()) {
+            // Stremio app-install links use stremio://, but the server must
+            // fetch addon manifests and resources over HTTP. Treat that
+            // scheme as the addon's HTTPS endpoint.
+            if url.scheme() == "stremio" {
+                let _ = url.set_scheme("https");
+            }
             let path = url
                 .path()
                 .trim_end_matches('/')
@@ -2979,6 +2985,15 @@ mod tests {
                 .contains("manifest.json"),
             "manifest.json not stripped: {url}"
         );
+    }
+
+    #[test]
+    fn manifest_url_converts_stremio_scheme_to_https() {
+        let url = StremioManifestUrl::try_new(
+            "stremio://example.com/path/manifest.json?apikey=abc",
+        )
+        .unwrap();
+        assert_eq!(url.as_str(), "https://example.com/path?apikey=abc");
     }
 
     #[test]
