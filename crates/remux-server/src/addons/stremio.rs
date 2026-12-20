@@ -185,7 +185,20 @@ pub(super) fn parse_manifest_info(
         // Parse as a URL so we strip /manifest.json and /configure from the path
         // even when a query string is present (a plain suffix match would miss
         // "…/manifest.json?apikey=abc" because the string doesn't end with the suffix).
-        if let Ok(mut url) = url::Url::parse(s.trim()) {
+        let trimmed = s.trim();
+        // Stremio app-install links use stremio://, but the server fetches
+        // manifests and resources over HTTP. Rewrite the prefix before parsing:
+        // url::Url::set_scheme intentionally rejects transitions between
+        // non-special (stremio) and special (https) schemes.
+        let parse_input = if trimmed
+            .get(..10)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("stremio://"))
+        {
+            format!("https://{}", &trimmed[10..])
+        } else {
+            trimmed.to_string()
+        };
+        if let Ok(mut url) = url::Url::parse(&parse_input) {
             let path = url
                 .path()
                 .trim_end_matches('/')
@@ -2979,6 +2992,30 @@ mod tests {
                 .contains("manifest.json"),
             "manifest.json not stripped: {url}"
         );
+    }
+
+    #[test]
+    fn manifest_url_converts_stremio_scheme_to_https() {
+        let url = StremioManifestUrl::try_new(
+            "stremio://example.com/path/manifest.json?apikey=abc",
+        )
+        .unwrap();
+        assert_eq!(url.as_str(), "https://example.com/path?apikey=abc");
+    }
+
+    #[test]
+    fn manifest_url_converts_torrentwl_stremio_link() {
+        let url =
+            StremioManifestUrl::try_new("stremio://luinog.prod.page/manifest.json")
+                .unwrap();
+        assert_eq!(url.as_str(), "https://luinog.prod.page/");
+    }
+
+    #[test]
+    fn manifest_url_converts_uppercase_stremio_scheme() {
+        let url =
+            StremioManifestUrl::try_new("STREMIO://example.com/manifest.json").unwrap();
+        assert_eq!(url.as_str(), "https://example.com/");
     }
 
     #[test]
